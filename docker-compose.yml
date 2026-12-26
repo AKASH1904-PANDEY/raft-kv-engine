@@ -1,0 +1,60 @@
+services:
+  node-1:
+    build: .
+    container_name: raft-node-1
+    command:
+      - "--id"
+      - "node-1"
+      - "--peers"
+      - "node-1=node-1:50051,node-2=node-2:50052,node-3=node-3:50053"
+      - "--data-dir"
+      - "/data"
+    ports:
+      - "50051:50051"
+    volumes:
+      - raft-data-1:/data
+    networks:
+      - raft-net
+
+  node-2:
+    build: .
+    container_name: raft-node-2
+    command:
+      - "--id"
+      - "node-2"
+      - "--peers"
+      - "node-1=node-1:50051,node-2=node-2:50052,node-3=node-3:50053"
+      - "--data-dir"
+      - "/data"
+    ports:
+      - "50052:50052"
+    volumes:
+      - raft-data-2:/data
+    networks:
+      - raft-net
+
+  node-3:
+    build: .
+    container_name: raft-node-3
+    command:
+      - "--id"
+      - "node-3"
+      - "--peers"
+      - "node-1=node-1:50051,node-2=node-2:50052,node-3=node-3:50053"
+      - "--data-dir"
+      - "/data"
+    ports:
+      - "50053:50053"
+    volumes:
+      - raft-data-3:/data
+    networks:
+      - raft-net
+
+volumes:
+  raft-data-1:
+  raft-data-2:
+  raft-data-3:
+
+networks:
+  raft-net:
+    driver: bridge

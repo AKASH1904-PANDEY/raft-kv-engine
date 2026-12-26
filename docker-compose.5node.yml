@@ -1,0 +1,96 @@
+services:
+  node-1:
+    build: .
+    container_name: raft5-node-1
+    command:
+      - "--id"
+      - "node-1"
+      - "--peers"
+      - "node-1=node-1:50051,node-2=node-2:50052,node-3=node-3:50053,node-4=node-4:50054,node-5=node-5:50055"
+      - "--data-dir"
+      - "/data"
+    ports:
+      - "50051:50051"
+    volumes:
+      - raft5-data-1:/data
+    networks:
+      - raft5-net
+
+  node-2:
+    build: .
+    container_name: raft5-node-2
+    command:
+      - "--id"
+      - "node-2"
+      - "--peers"
+      - "node-1=node-1:50051,node-2=node-2:50052,node-3=node-3:50053,node-4=node-4:50054,node-5=node-5:50055"
+      - "--data-dir"
+      - "/data"
+    ports:
+      - "50052:50052"
+    volumes:
+      - raft5-data-2:/data
+    networks:
+      - raft5-net
+
+  node-3:
+    build: .
+    container_name: raft5-node-3
+    command:
+      - "--id"
+      - "node-3"
+      - "--peers"
+      - "node-1=node-1:50051,node-2=node-2:50052,node-3=node-3:50053,node-4=node-4:50054,node-5=node-5:50055"
+      - "--data-dir"
+      - "/data"
+    ports:
+      - "50053:50053"
+    volumes:
+      - raft5-data-3:/data
+    networks:
+      - raft5-net
+
+  node-4:
+    build: .
+    container_name: raft5-node-4
+    command:
+      - "--id"
+      - "node-4"
+      - "--peers"
+      - "node-1=node-1:50051,node-2=node-2:50052,node-3=node-3:50053,node-4=node-4:50054,node-5=node-5:50055"
+      - "--data-dir"
+      - "/data"
+    ports:
+      - "50054:50054"
+    volumes:
+      - raft5-data-4:/data
+    networks:
+      - raft5-net
+
+  node-5:
+    build: .
+    container_name: raft5-node-5
+    command:
+      - "--id"
+      - "node-5"
+      - "--peers"
+      - "node-1=node-1:50051,node-2=node-2:50052,node-3=node-3:50053,node-4=node-4:50054,node-5=node-5:50055"
+      - "--data-dir"
+      - "/data"
+    ports:
+      - "50055:50055"
+    volumes:
+      - raft5-data-5:/data
+    networks:
+      - raft5-net
+
+volumes:
+  raft5-data-1:
+  raft5-data-2:
+  raft5-data-3:
+  raft5-data-4:
+  raft5-data-5:
+
+networks:
+  raft5-net:
+    driver: bridge

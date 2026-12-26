@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Raft-Lite Cluster Visualizer</title>
+    <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="app-shell">
+    <header class="topbar">
+        <div class="brand">
+            <span class="brand-dot" aria-hidden="true"></span>
+            <div>
+                <h1>Raft-Lite Control Plane</h1>
+                <p class="subtitle">Real-time Consensus Topology, Fault Injection &amp; Replicated KV Console</p>
+            </div>
+        </div>
+        <div class="topbar-metrics">
+            <div class="pill" id="sseBadge"><span class="pulse"></span>Connecting...</div>
+            <div class="stat-chip">Leader <strong id="hdrLeader">—</strong></div>
+            <div class="stat-chip">Quorum <strong id="hdrQuorum">—</strong></div>
+            <div class="stat-chip">Term <strong id="hdrTerm">0</strong></div>
+            <button class="btn btn-secondary" id="healAllBtn" type="button">Heal All Partitions</button>
+        </div>
+    </header>
+
+    <main class="main-grid">
+        <!-- Topology & Node Fault Controls -->
+        <section class="panel topology-panel">
+            <div class="panel-header">
+                <h2>Cluster Topology</h2>
+                <div class="legend">
+                    <span><i class="dot dot-leader"></i>Leader</span>
+                    <span><i class="dot dot-candidate"></i>Candidate</span>
+                    <span><i class="dot dot-follower"></i>Follower</span>
+                    <span><i class="dot dot-dead"></i>Stopped</span>
+                    <span><i class="line-sample"></i>Partitioned</span>
+                </div>
+            </div>
+            <div class="topology-stage" id="topologyStage">
+                <svg id="linksSvg" class="links-svg" viewBox="0 0 760 400" preserveAspectRatio="xMidYMid meet"></svg>
+                <div id="nodesLayer" class="nodes-layer"></div>
+            </div>
+        </section>
+
+        <!-- Right Sidebar: Interactive KV Console + Committed State -->
+        <aside class="sidebar">
+            <section class="panel kv-panel">
+                <div class="panel-header">
+                    <h2>Live KV Console</h2>
+                    <label class="toggle">
+                        <input type="checkbox" id="linearizableToggle" checked>
+                        <span>Linearizable Read</span>
+                    </label>
+                </div>
+                <form id="kvForm" class="kv-form" autocomplete="off">
+                    <input type="text" id="kvKey" placeholder="Key (e.g. user:101)" required>
+                    <input type="text" id="kvValue" placeholder="Value (e.g. alice)">
+                    <div class="kv-actions">
+                        <button type="button" class="btn btn-primary" id="btnPut">PUT</button>
+                        <button type="button" class="btn btn-info" id="btnGet">GET</button>
+                        <button type="button" class="btn btn-danger" id="btnDelete">DELETE</button>
+                    </div>
+                </form>
+                <div class="kv-output" id="kvOutput">Awaiting command...</div>
+            </section>
+
+            <section class="panel state-panel">
+                <div class="panel-header">
+                    <h2>Committed KV State</h2>
+                    <span class="badge-muted" id="kvCount">0 keys</span>
+                </div>
+                <div class="kv-table-wrap">
+                    <table class="kv-table">
+                        <thead>
+                        <tr><th>Key</th><th>Value</th></tr>
+                        </thead>
+                        <tbody id="kvTableBody">
+                        <tr><td colspan="2" class="empty-cell">No committed keys yet</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        </aside>
+
+        <!-- Replicated WAL Strip Inspector -->
+        <section class="panel wal-panel">
+            <div class="panel-header">
+                <h2>Write-Ahead Log (WAL) Streams</h2>
+                <div class="legend">
+                    <span><i class="entry-chip entry-put"></i>PUT</span>
+                    <span><i class="entry-chip entry-delete"></i>DEL</span>
+                    <span><i class="entry-chip entry-noop"></i>NOOP</span>
+                    <span class="uncommitted-key">Dashed = Uncommitted</span>
+                </div>
+            </div>
+            <div id="walRows" class="wal-rows"></div>
+        </section>
+
+        <!-- Event Timeline -->
+        <section class="panel events-panel">
+            <div class="panel-header">
+                <h2>Cluster Event Stream</h2>
+                <span class="badge-muted">Live · 200ms SSE</span>
+            </div>
+            <ul id="eventList" class="event-list"></ul>
+        </section>
+    </main>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>
