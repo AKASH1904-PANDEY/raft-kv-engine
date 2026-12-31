@@ -13,7 +13,7 @@
             <span class="brand-dot" aria-hidden="true"></span>
             <div>
                 <h1>Raft-Lite Control Plane</h1>
-                <p class="subtitle">Real-time Consensus Topology, Fault Injection &amp; Replicated KV Console</p>
+                <p class="subtitle">Pre-Vote · ReadIndex · Log Compaction · Click any link to toggle partition</p>
             </div>
         </div>
         <div class="topbar-metrics">
@@ -21,12 +21,12 @@
             <div class="stat-chip">Leader <strong id="hdrLeader">—</strong></div>
             <div class="stat-chip">Quorum <strong id="hdrQuorum">—</strong></div>
             <div class="stat-chip">Term <strong id="hdrTerm">0</strong></div>
-            <button class="btn btn-secondary" id="healAllBtn" type="button">Heal All Partitions</button>
+            <a class="btn btn-secondary" href="/metrics" target="_blank" rel="noopener">Metrics</a>
+            <button class="btn btn-secondary" id="healAllBtn" type="button">Heal All</button>
         </div>
     </header>
 
     <main class="main-grid">
-        <!-- Topology & Node Fault Controls -->
         <section class="panel topology-panel">
             <div class="panel-header">
                 <h2>Cluster Topology</h2>
@@ -35,7 +35,7 @@
                     <span><i class="dot dot-candidate"></i>Candidate</span>
                     <span><i class="dot dot-follower"></i>Follower</span>
                     <span><i class="dot dot-dead"></i>Stopped</span>
-                    <span><i class="line-sample"></i>Partitioned</span>
+                    <span><i class="line-sample"></i>Click link to cut/heal</span>
                 </div>
             </div>
             <div class="topology-stage" id="topologyStage">
@@ -44,26 +44,35 @@
             </div>
         </section>
 
-        <!-- Right Sidebar: Interactive KV Console + Committed State -->
         <aside class="sidebar">
             <section class="panel kv-panel">
                 <div class="panel-header">
                     <h2>Live KV Console</h2>
                     <label class="toggle">
                         <input type="checkbox" id="linearizableToggle" checked>
-                        <span>Linearizable Read</span>
+                        <span>ReadIndex (Linearizable)</span>
                     </label>
                 </div>
                 <form id="kvForm" class="kv-form" autocomplete="off">
-                    <input type="text" id="kvKey" placeholder="Key (e.g. user:101)" required>
-                    <input type="text" id="kvValue" placeholder="Value (e.g. alice)">
+                    <input type="text" id="kvKey" placeholder="Key (e.g. user:101 or hits)" required>
+                    <input type="text" id="kvValue" placeholder="Value / new value / delta (default 1)">
+                    <input type="text" id="kvExpected" placeholder="Expected value (optional, for CAS)">
                     <div class="kv-actions">
                         <button type="button" class="btn btn-primary" id="btnPut">PUT</button>
                         <button type="button" class="btn btn-info" id="btnGet">GET</button>
-                        <button type="button" class="btn btn-danger" id="btnDelete">DELETE</button>
+                        <button type="button" class="btn btn-danger" id="btnDelete">DEL</button>
+                        <button type="button" class="btn btn-warn" id="btnCas">CAS</button>
+                        <button type="button" class="btn btn-secondary" id="btnIncr">INCR</button>
                     </div>
                 </form>
                 <div class="kv-output" id="kvOutput">Awaiting command...</div>
+                <div class="sparkline-box">
+                    <div class="sparkline-head">
+                        <span>Commit Latency (ms)</span>
+                        <span id="latencySummary" class="badge-muted">—</span>
+                    </div>
+                    <svg id="sparklineSvg" class="sparkline-svg" viewBox="0 0 320 46" preserveAspectRatio="none"></svg>
+                </div>
             </section>
 
             <section class="panel state-panel">
@@ -84,21 +93,20 @@
             </section>
         </aside>
 
-        <!-- Replicated WAL Strip Inspector -->
         <section class="panel wal-panel">
             <div class="panel-header">
                 <h2>Write-Ahead Log (WAL) Streams</h2>
                 <div class="legend">
                     <span><i class="entry-chip entry-put"></i>PUT</span>
                     <span><i class="entry-chip entry-delete"></i>DEL</span>
+                    <span><i class="entry-chip entry-cas"></i>CAS</span>
+                    <span><i class="entry-chip entry-incr"></i>INCR</span>
                     <span><i class="entry-chip entry-noop"></i>NOOP</span>
-                    <span class="uncommitted-key">Dashed = Uncommitted</span>
                 </div>
             </div>
             <div id="walRows" class="wal-rows"></div>
         </section>
 
-        <!-- Event Timeline -->
         <section class="panel events-panel">
             <div class="panel-header">
                 <h2>Cluster Event Stream</h2>
