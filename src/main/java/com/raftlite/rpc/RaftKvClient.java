@@ -3,10 +3,14 @@ package com.raftlite.rpc;
 import com.raftlite.core.ClientReadResult;
 import com.raftlite.core.ClientWriteResult;
 import com.raftlite.core.ClusterConfig;
+import com.raftlite.proto.CompareAndSwapRequest;
+import com.raftlite.proto.CompareAndSwapResponse;
 import com.raftlite.proto.DeleteRequest;
 import com.raftlite.proto.DeleteResponse;
 import com.raftlite.proto.GetRequest;
 import com.raftlite.proto.GetResponse;
+import com.raftlite.proto.IncrementRequest;
+import com.raftlite.proto.IncrementResponse;
 import com.raftlite.proto.KvServiceGrpc;
 import com.raftlite.proto.PutRequest;
 import com.raftlite.proto.PutResponse;
@@ -29,7 +33,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Smart Raft-aware KV gRPC client with automatic leader caching, {@code leaderHint} redirects,
- * failover retries, and per-request correlation IDs.
+ * failover retries, and per-request UUID correlation IDs for exactly-once retries.
  */
 public final class RaftKvClient implements Closeable {
 
@@ -73,9 +77,6 @@ public final class RaftKvClient implements Closeable {
         this.cachedLeaderId = memberOrder.get(0);
     }
 
-    /**
-     * Allows callers (e.g., tests or CLI) to hint an initial node to contact first.
-     */
     public void hintNode(String nodeId) {
         if (members.containsKey(nodeId)) {
             this.cachedLeaderId = nodeId;
@@ -87,11 +88,14 @@ public final class RaftKvClient implements Closeable {
     }
 
     public ClientWriteResult put(String key, String value) {
-        String requestId = UUID.randomUUID().toString();
+        return put(key, value, UUID.randomUUID().toString());
+    }
+
+    public ClientWriteResult put(String key, String value, String requestId) {
         PutRequest request = PutRequest.newBuilder()
                 .setKey(key)
                 .setValue(value)
-                .setRequestId(requestId)
+                .setRequestId(requestId == null ? "" : requestId)
                 .build();
 
         String lastError = "No attempts executed";
@@ -123,10 +127,13 @@ public final class RaftKvClient implements Closeable {
     }
 
     public ClientWriteResult delete(String key) {
-        String requestId = UUID.randomUUID().toString();
+        return delete(key, UUID.randomUUID().toString());
+    }
+
+    public ClientWriteResult delete(String key, String requestId) {
         DeleteRequest request = DeleteRequest.newBuilder()
                 .setKey(key)
-                .setRequestId(requestId)
+                .setRequestId(requestId == null ? "" : requestId)
                 .build();
 
         String lastError = "No attempts executed";
@@ -155,6 +162,90 @@ public final class RaftKvClient implements Closeable {
             }
         }
         return ClientWriteResult.failure("DELETE failed after " + maxAttempts + " attempts: " + lastError, "", 0L, 0L);
+    }
+
+    public ClientWriteResult compareAndSwap(String key, String expectedValue, String newValue) {
+        return compareAndSwap(key, expectedValue, newValue, UUID.randomUUID().toString());
+    }
+
+    public ClientWriteResult compareAndSwap(
+            String key,
+            String expectedValue,
+            String newValue,
+            String requestId
+    ) {
+        CompareAndSwapRequest request = CompareAndSwapRequest.newBuilder()
+                .setKey(key)
+                .setExpectedValue(expectedValue == null ? "" : expectedValue)
+                .setNewValue(newValue == null ? "" : newValue)
+                .setRequestId(requestId == null ? "" : requestId)
+                .build();
+
+        String lastError = "No attempts executed";
+        String targetId = pickStartingNode();
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            ClusterConfig.PeerAddress target = members.get(targetId);
+            try {
+                CompareAndSwapResponse resp = stubFor(target)
+                        .withDeadlineAfter(rpcTimeoutMs, TimeUnit.MILLISECONDS)
+                        .compareAndSwap(request);
+                if (resp.getSuccess()) {
+                    cachedLeaderId = targetId;
+                    return ClientWriteResult.ok(
+                            targetId, resp.getCommitIndex(), resp.getTerm(),
+                            resp.getSwapped(), resp.getCurrentValue());
+                }
+                lastError = resp.getError();
+                targetId = nextTargetAfterRejection(targetId, resp.getLeaderHint());
+                sleepBriefly(attempt);
+            } catch (StatusRuntimeException e) {
+                lastError = targetId + ": " + e.getStatus().getCode();
+                clearLeaderCacheIfMatches(targetId);
+                targetId = nextRoundRobin(targetId);
+                sleepBriefly(attempt);
+            }
+        }
+        return ClientWriteResult.failure("CAS failed after " + maxAttempts + " attempts: " + lastError, "", 0L, 0L);
+    }
+
+    public ClientWriteResult increment(String key, long delta) {
+        return increment(key, delta, UUID.randomUUID().toString());
+    }
+
+    public ClientWriteResult increment(String key, long delta, String requestId) {
+        IncrementRequest request = IncrementRequest.newBuilder()
+                .setKey(key)
+                .setDelta(delta)
+                .setRequestId(requestId == null ? "" : requestId)
+                .build();
+
+        String lastError = "No attempts executed";
+        String targetId = pickStartingNode();
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            ClusterConfig.PeerAddress target = members.get(targetId);
+            try {
+                IncrementResponse resp = stubFor(target)
+                        .withDeadlineAfter(rpcTimeoutMs, TimeUnit.MILLISECONDS)
+                        .increment(request);
+                if (resp.getSuccess()) {
+                    cachedLeaderId = targetId;
+                    return ClientWriteResult.ok(
+                            targetId, resp.getCommitIndex(), resp.getTerm(),
+                            true, Long.toString(resp.getNewValue()));
+                }
+                lastError = resp.getError();
+                targetId = nextTargetAfterRejection(targetId, resp.getLeaderHint());
+                sleepBriefly(attempt);
+            } catch (StatusRuntimeException e) {
+                lastError = targetId + ": " + e.getStatus().getCode();
+                clearLeaderCacheIfMatches(targetId);
+                targetId = nextRoundRobin(targetId);
+                sleepBriefly(attempt);
+            }
+        }
+        return ClientWriteResult.failure("INCR failed after " + maxAttempts + " attempts: " + lastError, "", 0L, 0L);
     }
 
     public ClientReadResult get(String key) {
@@ -239,7 +330,6 @@ public final class RaftKvClient implements Closeable {
     }
 
     private void sleepBriefly(int attempt) {
-        // Skip backoff on the first quick redirect to a hinted leader.
         if (attempt == 1 && cachedLeaderId != null) {
             return;
         }
