@@ -10,8 +10,10 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
@@ -24,41 +26,45 @@ import java.util.zip.CRC32;
 /**
  * Append-only, disk-backed Write-Ahead Log (WAL) using pure Java {@link FileChannel} with {@code fsync}.
  *
- * <p>On-disk frame format (repeated sequentially for 1-based contiguous Raft log entries):
+ * <p>On-disk file format (version 2 with self-describing compaction header):
  * <pre>
- *   [int32 payloadLength]   // serialized LogEntryProto byte length
- *   [int32 crc32]           // CRC32 checksum of payload bytes
- *   [byte[payloadLength]]   // LogEntryProto bytes
- * </pre>
+ *   File header (24 bytes):
+ *     [int32 magic = 0x5257414C ("RWAL")]
+ *     [int32 version = 2]
+ *     [int64 baseIndex]   // last index covered by snapshot (0 when uncompacted)
+ *     [int64 baseTerm]    // term of baseIndex (0 when uncompacted)
  *
- * <p>Safety &amp; recovery properties:
- * <ul>
- *   <li>Every append and truncation calls {@link FileChannel#force(boolean)} before returning.</li>
- *   <li>Torn writes at the tail (partial header, truncated payload, or bad CRC on the final frame)
- *       are automatically truncated back to the last intact frame during open/recovery.</li>
- *   <li>Corruption in a non-trailing frame throws {@link WalCorruptionException} rather than
- *       silently discarding subsequent valid entries.</li>
- *   <li>All operations are guarded by a {@link ReentrantLock}.</li>
- * </ul>
+ *   Repeated entry frames (for contiguous indices baseIndex+1 .. lastIndex):
+ *     [int32 payloadLength]   // serialized LogEntryProto byte length
+ *     [int32 crc32]           // CRC32 over payloadLength bytes + payload bytes
+ *     [byte[payloadLength]]   // LogEntryProto bytes
+ * </pre>
  */
 public final class WriteAheadLog implements Closeable {
 
     private static final Logger log = LoggerFactory.getLogger(WriteAheadLog.class);
 
+    static final int FILE_MAGIC = 0x5257414C; // "RWAL"
+    static final int FILE_VERSION = 2;
+    static final int FILE_HEADER_BYTES = Integer.BYTES + Integer.BYTES + Long.BYTES + Long.BYTES;
     static final int HEADER_BYTES = Integer.BYTES + Integer.BYTES; // length + crc32
     static final int MAX_ENTRY_BYTES = 16 * 1024 * 1024; // 16 MiB sanity guard
 
     private final Path filePath;
-    private final FileChannel channel;
+    private final Path tempFilePath;
     private final ReentrantLock lock = new ReentrantLock();
 
+    private FileChannel channel;
+    private long baseIndex = 0L;
+    private long baseTerm = 0L;
     private final List<LogEntry> entries = new ArrayList<>();
     private final List<Long> offsets = new ArrayList<>();
-    private long validEndOffset = 0L;
+    private long validEndOffset = FILE_HEADER_BYTES;
     private boolean closed = false;
 
     private WriteAheadLog(Path filePath, FileChannel channel) throws IOException {
         this.filePath = filePath;
+        this.tempFilePath = filePath.resolveSibling(filePath.getFileName() + ".compact.tmp");
         this.channel = channel;
         recover();
     }
@@ -72,11 +78,7 @@ public final class WriteAheadLog implements Closeable {
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        FileChannel channel = FileChannel.open(
-                walFile,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.READ,
-                StandardOpenOption.WRITE);
+        FileChannel channel = openChannel(walFile);
         try {
             return new WriteAheadLog(walFile, channel);
         } catch (IOException | RuntimeException e) {
@@ -137,7 +139,7 @@ public final class WriteAheadLog implements Closeable {
 
             for (byte[] payload : payloads) {
                 newOffsets.add(cursor);
-                int crc = computeCrc(payload);
+                int crc = computeFrameCrc(payload.length, payload);
                 buffer.putInt(payload.length);
                 buffer.putInt(crc);
                 buffer.put(payload);
@@ -159,20 +161,20 @@ public final class WriteAheadLog implements Closeable {
 
     /**
      * Deletes the entry at {@code fromIndex} and all subsequent entries, truncating and fsyncing the WAL.
-     * Used during Raft §5.3 AppendEntries conflict resolution.
      */
     public void truncateFrom(long fromIndex) throws IOException {
-        if (fromIndex < 1) {
-            throw new IllegalArgumentException("fromIndex must be >= 1, got: " + fromIndex);
-        }
-
         lock.lock();
         try {
             ensureOpen();
-            if (fromIndex > entries.size()) {
+            if (fromIndex <= baseIndex) {
+                throw new IllegalArgumentException(
+                        "Cannot truncate compacted WAL index=" + fromIndex + " (baseIndex=" + baseIndex + ")");
+            }
+            long currentLast = lastIndexLocked();
+            if (fromIndex > currentLast) {
                 return;
             }
-            int listIdx = (int) (fromIndex - 1);
+            int listIdx = (int) (fromIndex - baseIndex - 1);
             long targetOffset = offsets.get(listIdx);
 
             channel.truncate(targetOffset);
@@ -184,7 +186,47 @@ public final class WriteAheadLog implements Closeable {
             validEndOffset = targetOffset;
 
             log.info("Truncated WAL from index={} (new lastIndex={}, bytes={})",
-                    fromIndex, entries.size(), validEndOffset);
+                    fromIndex, lastIndexLocked(), validEndOffset);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Atomically compacts the WAL prefix up to and including {@code snapshotIndex},
+     * retaining any entries strictly after {@code snapshotIndex}.
+     */
+    public void compactUpTo(long snapshotIndex, long snapshotTerm) throws IOException {
+        lock.lock();
+        try {
+            ensureOpen();
+            if (snapshotIndex <= baseIndex) {
+                return;
+            }
+            List<LogEntry> retained = new ArrayList<>();
+            for (LogEntry entry : entries) {
+                if (entry.index() > snapshotIndex) {
+                    retained.add(entry);
+                }
+            }
+            rewriteAtomicallyLocked(snapshotIndex, snapshotTerm, retained);
+            log.info("Compacted WAL to baseIndex={} baseTerm={} (retained={} entries, bytes={})",
+                    baseIndex, baseTerm, entries.size(), validEndOffset);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Atomically replaces the entire WAL with an empty compacted log anchored at
+     * {@code (snapshotIndex, snapshotTerm)} (used when installing a snapshot from leader).
+     */
+    public void resetToSnapshot(long snapshotIndex, long snapshotTerm) throws IOException {
+        lock.lock();
+        try {
+            ensureOpen();
+            rewriteAtomicallyLocked(snapshotIndex, snapshotTerm, List.of());
+            log.info("Reset WAL to snapshot anchor (baseIndex={}, baseTerm={})", baseIndex, baseTerm);
         } finally {
             lock.unlock();
         }
@@ -193,31 +235,29 @@ public final class WriteAheadLog implements Closeable {
     public Optional<LogEntry> get(long index) {
         lock.lock();
         try {
-            if (index < 1 || index > entries.size()) {
+            if (index <= baseIndex || index > lastIndexLocked()) {
                 return Optional.empty();
             }
-            return Optional.of(entries.get((int) (index - 1)));
+            return Optional.of(entries.get((int) (index - baseIndex - 1)));
         } finally {
             lock.unlock();
         }
     }
 
     /**
-     * Returns the term at {@code index}, using {@code 0} for the empty-log sentinel index {@code 0}.
+     * Returns the term at {@code index}, using {@code baseTerm} for {@code baseIndex}
+     * (which is {@code 0} for an uncompacted empty log).
      */
     public OptionalLong termAt(long index) {
-        if (index < 0) {
-            return OptionalLong.empty();
-        }
-        if (index == 0) {
-            return OptionalLong.of(0L);
-        }
         lock.lock();
         try {
-            if (index > entries.size()) {
+            if (index < baseIndex || index > lastIndexLocked()) {
                 return OptionalLong.empty();
             }
-            return OptionalLong.of(entries.get((int) (index - 1)).term());
+            if (index == baseIndex) {
+                return OptionalLong.of(baseTerm);
+            }
+            return OptionalLong.of(entries.get((int) (index - baseIndex - 1)).term());
         } finally {
             lock.unlock();
         }
@@ -232,10 +272,14 @@ public final class WriteAheadLog implements Closeable {
         }
         lock.lock();
         try {
-            if (startIndex > entries.size()) {
+            if (startIndex <= baseIndex) {
+                return List.copyOf(entries);
+            }
+            long currentLast = lastIndexLocked();
+            if (startIndex > currentLast) {
                 return List.of();
             }
-            return List.copyOf(entries.subList((int) (startIndex - 1), entries.size()));
+            return List.copyOf(entries.subList((int) (startIndex - baseIndex - 1), entries.size()));
         } finally {
             lock.unlock();
         }
@@ -261,6 +305,24 @@ public final class WriteAheadLog implements Closeable {
         }
     }
 
+    public long baseIndex() {
+        lock.lock();
+        try {
+            return baseIndex;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public long baseTerm() {
+        lock.lock();
+        try {
+            return baseTerm;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public long lastIndex() {
         lock.lock();
         try {
@@ -273,7 +335,7 @@ public final class WriteAheadLog implements Closeable {
     public long lastTerm() {
         lock.lock();
         try {
-            return entries.isEmpty() ? 0L : entries.get(entries.size() - 1).term();
+            return entries.isEmpty() ? baseTerm : entries.get(entries.size() - 1).term();
         } finally {
             lock.unlock();
         }
@@ -315,7 +377,7 @@ public final class WriteAheadLog implements Closeable {
     }
 
     private long lastIndexLocked() {
-        return entries.size();
+        return baseIndex + entries.size();
     }
 
     private void ensureOpen() throws IOException {
@@ -324,9 +386,84 @@ public final class WriteAheadLog implements Closeable {
         }
     }
 
+    private void rewriteAtomicallyLocked(long newBaseIndex, long newBaseTerm, List<LogEntry> retained)
+            throws IOException {
+        List<Long> newOffsets = new ArrayList<>(retained.size());
+        long cursor = FILE_HEADER_BYTES;
+
+        try (FileChannel tmp = FileChannel.open(
+                tempFilePath,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.WRITE)) {
+            writeFully(tmp, encodeFileHeader(newBaseIndex, newBaseTerm));
+            for (LogEntry entry : retained) {
+                byte[] payload = entry.toProto().toByteArray();
+                ByteBuffer frame = ByteBuffer.allocate(HEADER_BYTES + payload.length);
+                frame.putInt(payload.length);
+                frame.putInt(computeFrameCrc(payload.length, payload));
+                frame.put(payload);
+                frame.flip();
+                newOffsets.add(cursor);
+                writeFully(tmp, frame);
+                cursor += HEADER_BYTES + payload.length;
+            }
+            tmp.force(true);
+        }
+
+        // Close active handle before atomic move (required on Windows NTFS).
+        channel.close();
+        try {
+            moveAtomically(tempFilePath, filePath);
+        } finally {
+            channel = openChannel(filePath);
+            channel.position(cursor);
+        }
+
+        baseIndex = newBaseIndex;
+        baseTerm = newBaseTerm;
+        entries.clear();
+        entries.addAll(retained);
+        offsets.clear();
+        offsets.addAll(newOffsets);
+        validEndOffset = cursor;
+    }
+
     private void recover() throws IOException {
         long fileSize = channel.size();
-        long pos = 0L;
+        if (fileSize == 0L) {
+            writeFully(channel, encodeFileHeader(0L, 0L));
+            channel.force(true);
+            baseIndex = 0L;
+            baseTerm = 0L;
+            validEndOffset = FILE_HEADER_BYTES;
+            return;
+        }
+        if (fileSize < FILE_HEADER_BYTES) {
+            throw new WalCorruptionException("WAL file header truncated: size=" + fileSize);
+        }
+
+        ByteBuffer fileHeader = ByteBuffer.allocate(FILE_HEADER_BYTES);
+        readFully(channel, fileHeader, 0L);
+        fileHeader.flip();
+
+        int magic = fileHeader.getInt();
+        if (magic != FILE_MAGIC) {
+            throw new WalCorruptionException("Invalid WAL file magic: 0x" + Integer.toHexString(magic));
+        }
+        int version = fileHeader.getInt();
+        if (version != FILE_VERSION) {
+            throw new WalCorruptionException("Unsupported WAL version: " + version);
+        }
+        baseIndex = fileHeader.getLong();
+        baseTerm = fileHeader.getLong();
+        if (baseIndex < 0 || baseTerm < 0) {
+            throw new WalCorruptionException(
+                    "Invalid WAL header anchor: baseIndex=" + baseIndex + ", baseTerm=" + baseTerm);
+        }
+
+        long pos = FILE_HEADER_BYTES;
+        validEndOffset = FILE_HEADER_BYTES;
         ByteBuffer header = ByteBuffer.allocate(HEADER_BYTES);
         boolean truncatedTail = false;
 
@@ -367,7 +504,7 @@ public final class WriteAheadLog implements Closeable {
 
             byte[] payload = new byte[payloadLength];
             readFully(channel, ByteBuffer.wrap(payload), pos + HEADER_BYTES);
-            int computedCrc = computeCrc(payload);
+            int computedCrc = computeFrameCrc(payloadLength, payload);
 
             if (computedCrc != storedCrc) {
                 if (frameEnd == fileSize) {
@@ -382,7 +519,7 @@ public final class WriteAheadLog implements Closeable {
             }
 
             LogEntry entry = parseEntry(payload, pos);
-            long expectedIndex = entries.size() + 1L;
+            long expectedIndex = lastIndexLocked() + 1L;
             if (entry.index() != expectedIndex) {
                 throw new WalCorruptionException(
                         "Non-contiguous WAL entry during recovery at offset " + pos
@@ -401,11 +538,20 @@ public final class WriteAheadLog implements Closeable {
         }
         channel.position(validEndOffset);
 
-        if (!entries.isEmpty()) {
-            log.info("Recovered {} WAL entries from {} (lastIndex={}, lastTerm={}, bytes={})",
-                    entries.size(), filePath, lastIndexLocked(),
-                    entries.get(entries.size() - 1).term(), validEndOffset);
+        if (!entries.isEmpty() || baseIndex > 0) {
+            log.info("Recovered {} WAL entries from {} (baseIndex={}, lastIndex={}, lastTerm={}, bytes={})",
+                    entries.size(), filePath, baseIndex, lastIndexLocked(), lastTerm(), validEndOffset);
         }
+    }
+
+    private static ByteBuffer encodeFileHeader(long baseIndex, long baseTerm) {
+        ByteBuffer header = ByteBuffer.allocate(FILE_HEADER_BYTES);
+        header.putInt(FILE_MAGIC);
+        header.putInt(FILE_VERSION);
+        header.putLong(baseIndex);
+        header.putLong(baseTerm);
+        header.flip();
+        return header;
     }
 
     private static LogEntry parseEntry(byte[] payload, long offset) throws WalCorruptionException {
@@ -417,10 +563,31 @@ public final class WriteAheadLog implements Closeable {
         }
     }
 
-    private static int computeCrc(byte[] data) {
+    private static int computeFrameCrc(int length, byte[] data) {
         CRC32 crc32 = new CRC32();
+        crc32.update((length >>> 24) & 0xFF);
+        crc32.update((length >>> 16) & 0xFF);
+        crc32.update((length >>> 8) & 0xFF);
+        crc32.update(length & 0xFF);
         crc32.update(data, 0, data.length);
         return (int) crc32.getValue();
+    }
+
+    private static FileChannel openChannel(Path walFile) throws IOException {
+        return FileChannel.open(
+                walFile,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.READ,
+                StandardOpenOption.WRITE);
+    }
+
+    private static void moveAtomically(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (AtomicMoveNotSupportedException e) {
+            log.warn("Atomic move not supported for {}; falling back to standard replace", target);
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     private static void writeFully(FileChannel channel, ByteBuffer buffer) throws IOException {
