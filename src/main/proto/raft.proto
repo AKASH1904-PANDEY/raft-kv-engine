@@ -8,11 +8,17 @@ option java_outer_classname = "RaftProto";
 
 // Peer-to-peer Raft consensus RPC contract.
 service RaftService {
+  // Non-disruptive election check prior to incrementing currentTerm (Raft Thesis §9.6).
+  rpc PreVote(RequestVoteRequest) returns (RequestVoteResponse);
+
   // Invoked by candidates to gather votes (Raft §5.2, §5.4).
   rpc RequestVote(RequestVoteRequest) returns (RequestVoteResponse);
 
   // Invoked by leader to replicate log entries and as heartbeat (Raft §5.3).
   rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
+
+  // Invoked by leader to ship a compacted state snapshot to lagging followers (Raft §7).
+  rpc InstallSnapshot(InstallSnapshotRequest) returns (InstallSnapshotResponse);
 }
 
 // Client-facing replicated key-value RPC contract.
@@ -20,12 +26,16 @@ service KvService {
   rpc Put(PutRequest) returns (PutResponse);
   rpc Delete(DeleteRequest) returns (DeleteResponse);
   rpc Get(GetRequest) returns (GetResponse);
+  rpc CompareAndSwap(CompareAndSwapRequest) returns (CompareAndSwapResponse);
+  rpc Increment(IncrementRequest) returns (IncrementResponse);
 }
 
 enum CommandType {
   PUT = 0;
   DELETE = 1;
   NOOP = 2;
+  CAS = 3;
+  INCR = 4;
 }
 
 message CommandProto {
@@ -33,6 +43,8 @@ message CommandProto {
   string key = 2;
   string value = 3;
   string request_id = 4;
+  string expected_value = 5;
+  int64 delta = 6;
 }
 
 message LogEntryProto {
@@ -70,6 +82,25 @@ message AppendEntriesResponse {
   int64 conflict_term = 4;
 }
 
+message SnapshotEntryProto {
+  string key = 1;
+  string value = 2;
+}
+
+message InstallSnapshotRequest {
+  int64 term = 1;
+  string leader_id = 2;
+  int64 last_included_index = 3;
+  int64 last_included_term = 4;
+  repeated SnapshotEntryProto entries = 5;
+  repeated string applied_request_ids = 6;
+}
+
+message InstallSnapshotResponse {
+  int64 term = 1;
+  bool success = 2;
+}
+
 message PutRequest {
   string key = 1;
   string value = 2;
@@ -105,6 +136,38 @@ message GetRequest {
 message GetResponse {
   bool found = 1;
   string value = 2;
+  string error = 3;
+  string leader_hint = 4;
+  int64 commit_index = 5;
+  int64 term = 6;
+}
+
+message CompareAndSwapRequest {
+  string key = 1;
+  string expected_value = 2;
+  string new_value = 3;
+  string request_id = 4;
+}
+
+message CompareAndSwapResponse {
+  bool success = 1;
+  bool swapped = 2;
+  string current_value = 3;
+  string error = 4;
+  string leader_hint = 5;
+  int64 commit_index = 6;
+  int64 term = 7;
+}
+
+message IncrementRequest {
+  string key = 1;
+  int64 delta = 2;
+  string request_id = 3;
+}
+
+message IncrementResponse {
+  bool success = 1;
+  int64 new_value = 2;
   string error = 3;
   string leader_hint = 4;
   int64 commit_index = 5;
