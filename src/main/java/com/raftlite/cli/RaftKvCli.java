@@ -14,7 +14,8 @@ import java.util.List;
 /**
  * Interactive REPL client for a running Raft-Lite cluster.
  *
- * <p>Automatically caches and follows {@code leaderHint} redirects and fails over across crashes.
+ * <p>Supports {@code put}, {@code get}, {@code get-stale}, {@code del}, {@code cas},
+ * {@code incr}, {@code hint}, {@code leader}, {@code help}, and {@code exit}.
  */
 public final class RaftKvCli {
 
@@ -105,6 +106,43 @@ public final class RaftKvCli {
                         : "ERR: " + res.error();
                 yield new CommandResult(msg, false);
             }
+            case "cas" -> {
+                String[] casParts = line.split("\\s+", 4);
+                if (casParts.length < 4) {
+                    yield new CommandResult("Usage: cas <key> <expected> <newValue>", false);
+                }
+                String expected = "-".equals(casParts[2]) ? "" : casParts[2];
+                long start = System.nanoTime();
+                ClientWriteResult res = client.compareAndSwap(casParts[1], expected, casParts[3]);
+                long ms = (System.nanoTime() - start) / 1_000_000L;
+                String msg = res.success()
+                        ? (res.conditionMatched() ? "SWAPPED" : "NOT_SWAPPED")
+                                + " (value='" + res.resultValue() + "', leader=" + res.leaderHint()
+                                + ", commitIndex=" + res.commitIndex() + ", " + ms + "ms)"
+                        : "ERR: " + res.error();
+                yield new CommandResult(msg, false);
+            }
+            case "incr" -> {
+                if (parts.length < 2) {
+                    yield new CommandResult("Usage: incr <key> [delta]", false);
+                }
+                long delta = 1L;
+                if (parts.length == 3) {
+                    try {
+                        delta = Long.parseLong(parts[2].trim());
+                    } catch (NumberFormatException e) {
+                        yield new CommandResult("ERR: delta must be a valid integer", false);
+                    }
+                }
+                long start = System.nanoTime();
+                ClientWriteResult res = client.increment(parts[1], delta);
+                long ms = (System.nanoTime() - start) / 1_000_000L;
+                String msg = res.success()
+                        ? res.resultValue() + " (leader=" + res.leaderHint()
+                                + ", commitIndex=" + res.commitIndex() + ", " + ms + "ms)"
+                        : "ERR: " + res.error();
+                yield new CommandResult(msg, false);
+            }
             case "hint" -> {
                 if (parts.length < 2) {
                     yield new CommandResult("Usage: hint <nodeId>", false);
@@ -141,14 +179,16 @@ public final class RaftKvCli {
     private static String helpText() {
         return String.join("\n",
                 "Commands:",
-                "  put <key> <value>   Replicate and commit a key-value pair (value may contain spaces)",
-                "  get <key>           Linearizable read from the current Raft leader",
-                "  get-stale <key>     Local read from any reachable node (may lag behind leader)",
-                "  del <key>           Delete a key across the cluster",
-                "  hint <nodeId>       Point client cache at a specific node to test redirection",
-                "  leader              Show currently cached leader node ID",
-                "  help                Show this help text",
-                "  exit                Quit CLI"
+                "  put <key> <value>              Replicate and commit a key-value pair",
+                "  get <key>                      Linearizable ReadIndex read from current leader",
+                "  get-stale <key>                Local read from any reachable node",
+                "  del <key>                      Delete a key across the cluster",
+                "  cas <key> <expected> <new>     Atomic compare-and-swap (use '-' for absent)",
+                "  incr <key> [delta]             Atomic signed counter increment (default delta=1)",
+                "  hint <nodeId>                  Point client cache at a node to test redirection",
+                "  leader                         Show currently cached leader node ID",
+                "  help                           Show this help text",
+                "  exit                           Quit CLI"
         );
     }
 
