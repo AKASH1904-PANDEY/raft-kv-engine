@@ -8,11 +8,12 @@ import org.slf4j.LoggerFactory;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Thin lifecycle wrapper around an embedded gRPC {@link Server} for a Raft node.
+ * Thin lifecycle wrapper around an embedded gRPC {@link Server} with optional TLS support.
  */
 public final class RaftRpcServer implements Closeable {
 
@@ -22,8 +23,15 @@ public final class RaftRpcServer implements Closeable {
     private final int requestedPort;
 
     public RaftRpcServer(int port, List<BindableService> services) {
+        this(port, services, null, null);
+    }
+
+    public RaftRpcServer(int port, List<BindableService> services, Path tlsCertChain, Path tlsPrivateKey) {
         this.requestedPort = port;
         ServerBuilder<?> builder = ServerBuilder.forPort(port);
+        if (tlsCertChain != null && tlsPrivateKey != null) {
+            builder.useTransportSecurity(tlsCertChain.toFile(), tlsPrivateKey.toFile());
+        }
         for (BindableService service : services) {
             builder.addService(service);
         }
