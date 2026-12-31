@@ -1,6 +1,8 @@
 # Distributed Raft-Lite Key-Value Store & Fault-Tolerant Log Engine
 
-A portfolio-grade, zero-cost, local-first distributed consensus engine and replicated key-value store built in **Java 17** with **gRPC**, **Protocol Buffers**, a **crash-safe `FileChannel` Write-Ahead Log (WAL)**, and a **real-time Server-Sent Events (SSE) Web Visualizer**.
+[![CI](https://github.com/AKASH1904-PANDEY/raft-kv-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/AKASH1904-PANDEY/raft-kv-engine/actions/workflows/ci.yml)
+
+A portfolio-grade, zero-cost, local-first distributed consensus engine and replicated key-value store built in **Java 17** with **gRPC**, **Protocol Buffers**, a **crash-safe `FileChannel` Write-Ahead Log (WAL)**, **log compaction & snapshots**, **Pre-Vote**, **`ReadIndex` linearizable reads**, **atomic `CAS`/`INCR`**, **Prometheus `/metrics`**, and a **real-time Server-Sent Events (SSE) Web Visualizer**.
 
 ---
 
@@ -8,25 +10,27 @@ A portfolio-grade, zero-cost, local-first distributed consensus engine and repli
 
 ```mermaid
 flowchart TB
-    CLI["Interactive CLI (RaftKvCli)"] --> Client["RaftKvClient (gRPC + leaderHint Redirect)"]
+    CLI["Interactive CLI (RaftKvCli)"] --> Client["RaftKvClient (gRPC + leaderHint Redirect + request_id)"]
     Browser["Single-Page Web Dashboard (HTML/CSS/JS)"] <-->|SSE 200ms + REST| Bridge["VisualizerServer (com.sun.net.httpserver)"]
+    Prom["Prometheus / Curl"] -->|GET /metrics| Bridge
     Bridge --> Controller["ClusterController (Read-only Snapshots + Fault Controls)"]
     Controller --> Client
 
-    Client -->|Put / Delete / Get| KvRpc["KvGrpcService"]
-    Controller -.->|"Kill / Restart / Partition"| Runtime["NodeRuntime"]
+    Client -->|Put / Delete / Get / CAS / INCR| KvRpc["KvGrpcService"]
+    Controller -.->|"Kill / Restart / Partition / Link Cut"| Runtime["NodeRuntime"]
 
     subgraph Node["Raft Node (per process or container)"]
         direction TB
-        KvRpc --> RaftCore["RaftNode (ReentrantLock State Machine)"]
-        RaftRpc["RaftGrpcService (RequestVote / AppendEntries)"] --> RaftCore
+        KvRpc --> RaftCore["RaftNode (Pre-Vote · ReadIndex · Group Commit)"]
+        RaftRpc["RaftGrpcService (PreVote / RequestVote / AppendEntries / InstallSnapshot)"] --> RaftCore
         RaftCore -->|"fsync before reply"| Meta["MetadataStore (currentTerm, votedFor + CRC32)"]
-        RaftCore -->|"batched fsync + truncate"| WAL["WriteAheadLog (FileChannel + CRC32 + torn-tail recovery)"]
-        RaftCore -->|"strict index order"| KV["KvStateMachine (ConcurrentHashMap)"]
+        RaftCore -->|"batched fsync + compaction"| WAL["WriteAheadLog v2 (FileChannel + CRC32 + torn-tail recovery)"]
+        RaftCore -->|"atomic snapshot"| Snap["SnapshotStore (snapshot.state + CRC32)"]
+        RaftCore -->|"dedup + CAS/INCR"| KV["KvStateMachine (ConcurrentHashMap + LRU request_id)"]
         RaftCore -->|"immutable NodeSnapshot"| Controller
     end
 
-    RaftCore <-->|"GrpcRaftTransport (Netty Channels)"| Peers["Peer Raft Nodes"]
+    RaftCore <-->|"GrpcRaftTransport (Netty Channels, Optional TLS)"| Peers["Peer Raft Nodes"]
 ```
 
 ---
@@ -35,134 +39,114 @@ flowchart TB
 
 | Package | Responsibility |
 | --- | --- |
-| `com.raftlite.proto` | Generated gRPC & Protobuf classes from [`src/main/proto/raft.proto`](src/main/proto/raft.proto) (`RaftService`, `KvService`). |
-| `com.raftlite.core` | Immutable domain models (`ClusterConfig`, `Command`, `LogEntry`, `NodeRole`, `NodeSnapshot`, `PersistentMetadata`), `RaftNode` consensus engine, and `NodeRuntime` crash/restart container. |
-| `com.raftlite.wal` | Pure Java `FileChannel` append-only `WriteAheadLog` with CRC32 framing, $O(1)$ conflict truncation, torn-tail recovery, and atomic `MetadataStore` (temp + `fsync` + rename). |
-| `com.raftlite.kv` | Deterministic `KvStateMachine` backed by `ConcurrentHashMap` with idempotent replay and index-gap rejection. |
-| `com.raftlite.rpc` | `RaftTransport`, `GrpcRaftTransport`, `RaftGrpcService`, `KvGrpcService`, `RaftRpcServer`, and leader-redirecting `RaftKvClient`. |
-| `com.raftlite.web` | Zero-dependency HTTP/SSE `VisualizerServer`, `ClusterController`, `JsonWriter`, `ClusterVisualizerMain`, and offline UI assets in `src/main/resources/web/`. |
-| `com.raftlite.cli` | Standalone `RaftNodeMain` server entrypoint and interactive `RaftKvCli` REPL client. |
+| `com.raftlite.proto` | Generated gRPC & Protobuf classes from [`src/main/proto/raft.proto`](src/main/proto/raft.proto) (`PreVote`, `RequestVote`, `AppendEntries`, `InstallSnapshot`, `Put`, `Delete`, `Get`, `CompareAndSwap`, `Increment`). |
+| `com.raftlite.core` | Immutable domain models (`ClusterConfig`, `Command`, `LogEntry`, `NodeRole`, `NodeSnapshot`, `PersistentMetadata`, `ApplyResult`, `SnapshotData`), `RaftNode` consensus engine, and `NodeRuntime` crash/restart container. |
+| `com.raftlite.wal` | Pure Java `FileChannel` append-only `WriteAheadLog` v2 (self-describing compaction header, CRC32 over length+payload, $O(1)$ truncation, torn-tail recovery), `MetadataStore`, and `SnapshotStore`. |
+| `com.raftlite.kv` | Deterministic `KvStateMachine` backed by `ConcurrentHashMap` with bounded `request_id` deduplication, atomic `CAS`/`INCR`, and snapshot create/restore. |
+| `com.raftlite.rpc` | `RaftTransport`, `GrpcRaftTransport` (optional TLS), `RaftGrpcService`, `KvGrpcService`, `RaftRpcServer` (optional TLS), and leader-redirecting `RaftKvClient`. |
+| `com.raftlite.web` | Zero-dependency HTTP/SSE `VisualizerServer`, `ClusterController`, Prometheus `/metrics`, clickable pairwise link partitioning, animated leader RPC pulses, latency sparkline, and `ClusterVisualizerMain`. |
+| `com.raftlite.cli` | Standalone `RaftNodeMain`, interactive `RaftKvCli` REPL, and `RaftBenchmarkMain` load generator. |
 
 ---
 
-## Core Raft Safety Invariants Implemented
+## Core Raft Safety & Production Features Implemented
 
-1. **Monotonic `currentTerm`:** Persisted atomically to `metadata.state` (temp file + `fsync` + atomic move + CRC32) and enforced both in the domain record and at the persistence boundary.
-2. **At Most One Vote Per Term:** `votedFor` is fsync'd before sending `RequestVoteResponse(voteGranted=true)` and cannot change within the same term.
-3. **Election Restriction (Raft §5.4.1):** Candidates must have a log at least as up-to-date as the voter (`lastLogTerm`, then `lastLogIndex`).
-4. **Randomized Election Timeouts:** Monotonic `System.nanoTime()` deadlines avoid NTP clock jumps and split-vote livelocks.
-5. **No RPCs Under Lock:** Consensus state is guarded by a `ReentrantLock`; outbound RPC requests are snapshotted under lock, sent asynchronously, and responses are re-validated against `(alive, role, currentTerm)`.
-6. **Log Matching & Fast Backtracking (Raft §5.3):** `AppendEntries` verifies `prevLogIndex`/`prevLogTerm`, returns `conflictIndex`/`conflictTerm` hints for fast rollback, truncates conflicting suffixes on disk, and skips duplicate matching entries safely.
-7. **Quorum Commit & Leader NOOP Barrier (Raft §5.4.2):** Newly elected leaders append a `NOOP` entry in their current term and only advance `commitIndex` for current-term entries replicated to $\lfloor N/2 \rfloor + 1$ nodes.
-8. **Torn-Tail Crash Recovery:** Incomplete headers, truncated payloads, trailing CRC mismatches, and OS zero-filled tails are truncated back to the last intact frame on startup; mid-log corruption raises `WalCorruptionException`.
+1. **Monotonic `currentTerm` & Single Vote Per Term:** Persisted atomically to `metadata.state` (temp + `fsync` + atomic move + CRC32) before replying to RPCs.
+2. **Pre-Vote Protocol (Raft Thesis §9.6):** Nodes run a non-disruptive `PreVote` round before incrementing `currentTerm`, preventing partitioned or restarted nodes from bumping terms while a healthy leader is active.
+3. **Linearizable Reads via `ReadIndex` (Raft §8):** `GET` with `linearizable=true` performs a quorum heartbeat round-trip before serving, preventing partitioned former leaders from returning stale data.
+4. **Exactly-Once Client Retries:** Bounded LRU `request_id` deduplication cache inside `KvStateMachine` (and persisted inside snapshots) guarantees retried `PUT`/`DELETE`/`CAS`/`INCR` requests apply at most once.
+5. **Atomic Conditional Operations:** `CAS` (compare-and-swap) and `INCR` (signed 64-bit counter) replicated deterministically via Raft.
+6. **Log Compaction & `InstallSnapshot` (Raft §7):** Auto-snapshots state machine and compacts WAL prefix atomically (`raft.wal` v2 header records `baseIndex`/`baseTerm`); lagging followers catch up via `InstallSnapshot`.
+7. **Group-Commit WAL Batching:** Concurrent client proposals are coalesced into a single `wal.appendAll(...)` + single `fsync`.
+8. **Optional gRPC TLS:** `GrpcRaftTransport` and `RaftRpcServer` support TLS cert/key configuration out of the box (plaintext by default for zero-setup local demos).
+9. **Observability:** Real-time 200ms SSE dashboard with clickable pairwise link partitioning, animated RPC pulses, latency sparkline, and Prometheus `GET /metrics`.
+
+---
+
+## Local Benchmark Results (Windows NTFS, Strict `fsync` Per Batch)
+
+Measured on a 3-node localhost gRPC cluster (`RaftBenchmarkMain --nodes 3 --writes 150 --concurrency 6`):
+
+| Metric | Value |
+| --- | --- |
+| Cluster size | 3 nodes (quorum 2) |
+| Committed writes | 150 / 150 (concurrency = 6) |
+| Total duration | 6.10 s |
+| Throughput | **24.6 committed writes/sec** |
+| Latency (p50 / p95 / p99) | **206.49 ms / 478.97 ms / 504.42 ms** |
+| Group commit | 150 batches for 155 entries (1.03 avg/batch) |
+| Leader failover recovery | **238 ms** (`node-3 -> node-2`, full Pre-Vote + election + NOOP) |
+
+Re-run anytime:
+```powershell
+if (-not $env:JAVA_HOME) { $env:JAVA_HOME = "C:\Program Files\Java\jdk-21" }
+.\mvnw.cmd -q package -DskipTests -B
+& "$env:JAVA_HOME\bin\java.exe" -cp "target\raft-kv-engine-1.0.0-SNAPSHOT.jar;target\lib\*" com.raftlite.cli.RaftBenchmarkMain --nodes 3 --writes 150 --concurrency 6
+```
 
 ---
 
 ## Quickstart (Windows PowerShell)
 
-> **Zero global Maven needed:** This repo includes the official Apache Maven Wrapper (`mvnw.cmd`). Set `JAVA_HOME` once per terminal if not already configured globally.
-
 ```powershell
-# Point JAVA_HOME at your JDK 17+ installation if unset
 if (-not $env:JAVA_HOME) { $env:JAVA_HOME = "C:\Program Files\Java\jdk-21" }
 
-# 1. Compile, generate gRPC/Protobuf stubs, and run the full JUnit 5 suite (37 tests)
+# 1. Compile, generate gRPC/Protobuf stubs, and run all 44 tests
 .\mvnw.cmd test -B
 
-# 2. Package runnable JAR + runtime dependencies into target/lib/
-.\mvnw.cmd package -DskipTests -B
-```
-
-### Launch the Live 3-Node Cluster + Web Visualizer
-
-```powershell
+# 2. Launch 3-node cluster + live Web Visualizer (http://localhost:8080)
 .\mvnw.cmd -q exec:java "-Dexec.args=--nodes 3 --base-port 50051 --web-port 8080"
-```
 
-Open **`http://localhost:8080`** in your browser!
-
-To launch a **5-node** cluster (survives 2 simultaneous failures):
-
-```powershell
+# 3. Launch 5-node cluster (survives 2 simultaneous failures)
 .\mvnw.cmd -q exec:java "-Dexec.args=--nodes 5 --base-port 50051 --web-port 8080 --data-dir data/demo5"
 ```
 
-### Run the Interactive CLI Client (in a second PowerShell window)
+### Interactive CLI Client
 
 ```powershell
 .\mvnw.cmd -q exec:java "-Dexec.mainClass=com.raftlite.cli.RaftKvCli" "-Dexec.args=--peers node-1=127.0.0.1:50051,node-2=127.0.0.1:50052,node-3=127.0.0.1:50053"
 ```
 
-Sample REPL session:
 ```text
 raft-kv [node-1]> put user:1 alice
-OK (leader=node-2, commitIndex=2, term=1, 14ms)
 raft-kv [node-2]> get user:1
-alice (linearizable, commitIndex=2, term=1, 3ms)
+raft-kv [node-2]> incr visits 5
+raft-kv [node-2]> cas lock - owner-A
+raft-kv [node-2]> cas lock owner-A owner-B
 raft-kv [node-2]> hint node-3
-Cached leader hint set to: node-3
-raft-kv [node-3]> put role distributed systems
-OK (leader=node-2, commitIndex=3, term=1, 11ms)
-raft-kv [node-2]> del user:1
-OK (deleted 'user:1', leader=node-2, commitIndex=4, term=1, 9ms)
-raft-kv [node-2]> exit
+raft-kv [node-3]> del user:1
 ```
 
 ---
 
 ## Optional Docker Compose (3-Node & 5-Node)
 
-Requires Docker Desktop. Persistent named volumes preserve WAL and metadata across container restarts.
-
 ```powershell
 # 3-node cluster (ports 50051-50053)
 docker compose up --build -d
-docker compose logs -f
-
-# Test leader crash & recovery
 docker stop raft-node-1
 docker start raft-node-1
-
-# Tear down
 docker compose down -v
-```
 
-For the **5-node** cluster (ports `50051-50055`):
-
-```powershell
+# 5-node cluster (ports 50051-50055)
 docker compose -f docker-compose.5node.yml up --build -d
 docker compose -f docker-compose.5node.yml down -v
 ```
 
 ---
 
-## Live Demo Walkthrough (Portfolio / Interview Script)
-
-1. **Leader Election:** Start the 3-node visualizer at `http://localhost:8080`. Point out randomized timeouts electing a single emerald `LEADER` with a `NOOP` entry at index `#1`.
-2. **Quorum Writes & Log Strip:** Use the KV console to `PUT a=1`, `PUT b=2`, `DELETE a`. Show all three nodes' WAL strips advancing identically past `commitIndex`.
-3. **Leader Crash & Automatic Failover:** Click **Kill** on the leader. Watch a follower time out, bump the term, and win election within ~300–500ms. Keep issuing writes — they commit transparently on the new leader.
-4. **Disk-Backed Recovery:** Click **Restart** on the killed node. It recovers from its fsync'd WAL, steps down cleanly, and catches up on missed entries.
-5. **Split-Brain Partition & Heal:** Click **Partition** on the leader (isolating it from the majority). Show the majority electing a higher-term leader while the old leader cannot commit. Click **Heal** and watch the former leader step down immediately upon seeing the higher term.
-
----
-
-## Test Suite Overview
+## Test Suite Overview (44 Passing Tests)
 
 | Test Class | What It Verifies |
 | --- | --- |
 | `CoreModelsTest` | Metadata monotonic term / single-vote invariants, Command/LogEntry validation, quorum math, snapshot immutability, Protobuf round-trips |
-| `WalAndMetadataTest` | Atomic metadata persistence, CRC corruption detection, WAL batching, $O(1)$ truncation, all 4 torn-tail recovery modes, mid-log corruption detection |
+| `WalAndMetadataTest` | Atomic metadata persistence, CRC corruption detection, WAL v2 batching, $O(1)$ truncation, torn-tail recovery, mid-log corruption |
 | `KvStateMachineTest` | Strict apply order, duplicate replay idempotency, index-gap rejection, snapshot immutability |
-| `LeaderElectionTest` | Real localhost gRPC 3-node election, leader stop re-election, symmetric partition split-brain prevention, §5.4.1 stale-log rejection, vote durability across restart, 1-node election |
-| `LogReplicationTest` | 3-node quorum replication, minority outage catch-up, no-quorum commit blocking, conflict truncation & fast rollback, duplicate `AppendEntries` safety, end-to-end `KvService` gRPC |
-| `FailureSimulationTest` | Transparent client redirects & crash failover, full 3-node reboot durability, 5-node dual simultaneous failure, torn WAL tail recovery, uncommitted split-brain entry truncation |
-| `VisualizerServerTest` | Static UI assets, live REST `PUT`/`GET`/`DELETE`, real SSE `event: state` stream, fault-injection HTTP endpoints |
-| `RaftKvCliTest` | Peer spec parsing and end-to-end interactive REPL commands |
-
----
-
-## Potential Extensions
-
-- **Log Compaction & Snapshotting (`InstallSnapshot` RPC):** Bound WAL growth for long-running production clusters.
-- **ReadIndex Linearizable Reads:** Confirm leadership quorum round-trip before serving reads without writing a log entry.
-- **Dynamic Cluster Membership:** Joint-consensus configuration changes (add/remove nodes online).
+| `LeaderElectionTest` | Real gRPC 3-node election, leader stop re-election, split-brain partition heal, §5.4.1 stale-log rejection, persisted vote durability |
+| `LogReplicationTest` | 3-node quorum replication, minority outage catch-up, no-quorum blocking, conflict truncation & fast rollback, end-to-end `KvService` |
+| `FailureSimulationTest` | Client redirects & crash failover, full reboot durability, 5-node dual failures, torn WAL recovery, uncommitted split-brain truncation |
+| `AdvancedRaftFeaturesTest` | Pre-Vote term protection, `ReadIndex` stale-leader rejection, `request_id` deduplication, `CAS`/`INCR`, auto-snapshot + `InstallSnapshot`, group commit, Prometheus `/metrics`, link partition/heal REST |
+| `DeterministicSimulationTest` | Seeded in-memory fault-injecting simulation verifying Election Safety & State Machine Safety under packet drops and jitter |
+| `LinearizabilityTest` | Mini-Jepsen concurrent `INCR` + `ReadIndex` real-time monotonic linearizability check across leader crash & restart |
+| `VisualizerServerTest` | Static UI assets, live REST KV endpoints, SSE `event: state` stream, fault-injection endpoints |
+| `RaftKvCliTest` | Peer spec parsing and end-to-end REPL command execution |
