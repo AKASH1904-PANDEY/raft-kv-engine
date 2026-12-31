@@ -7,6 +7,7 @@ import com.raftlite.rpc.RaftGrpcService;
 import com.raftlite.rpc.RaftRpcServer;
 import com.raftlite.rpc.RaftTransport;
 import com.raftlite.wal.MetadataStore;
+import com.raftlite.wal.SnapshotStore;
 import com.raftlite.wal.WriteAheadLog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -18,14 +19,12 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Lifecycle container bundling a Raft node with its durable storage, KV state machine,
- * peer transport, and gRPC server.
- *
- * <p>Supports simulating realistic process crashes ({@link #kill()}) and full disk-backed
- * restarts ({@link #restart()}) without discarding persistent state in {@code dataDir}.
+ * Lifecycle container bundling a Raft node with its durable metadata, snapshot store,
+ * WAL, KV state machine, peer transport, and gRPC server.
  */
 public final class NodeRuntime implements Closeable {
 
@@ -33,11 +32,13 @@ public final class NodeRuntime implements Closeable {
 
     public static final String METADATA_FILE = "metadata.state";
     public static final String WAL_FILE = "raft.wal";
+    public static final String SNAPSHOT_FILE = "snapshot.state";
 
     private final ClusterConfig config;
     private final ReentrantLock lifecycleLock = new ReentrantLock();
 
     private MetadataStore metadataStore;
+    private SnapshotStore snapshotStore;
     private WriteAheadLog wal;
     private KvStateMachine stateMachine;
     private RaftTransport transport;
@@ -49,9 +50,6 @@ public final class NodeRuntime implements Closeable {
         this.config = Objects.requireNonNull(config, "config must not be null");
     }
 
-    /**
-     * Opens durable storage from disk, recovers WAL + metadata, starts gRPC server, and starts Raft consensus.
-     */
     public void start() throws IOException {
         lifecycleLock.lock();
         try {
@@ -62,18 +60,25 @@ public final class NodeRuntime implements Closeable {
             MDC.put("nodeId", config.nodeId());
             try {
                 metadataStore = new MetadataStore(dataDir.resolve(METADATA_FILE));
+                snapshotStore = new SnapshotStore(dataDir.resolve(SNAPSHOT_FILE));
                 wal = WriteAheadLog.open(dataDir.resolve(WAL_FILE));
                 stateMachine = new KvStateMachine();
+                SnapshotData savedSnapshot = snapshotStore.load();
+                if (savedSnapshot.lastIncludedIndex() > 0) {
+                    stateMachine.restoreFromSnapshot(savedSnapshot);
+                    log.info("Restored KV state machine from snapshot (lastIncludedIndex={}, keys={})",
+                            savedSnapshot.lastIncludedIndex(), savedSnapshot.state().size());
+                }
                 transport = new GrpcRaftTransport();
-                node = new RaftNode(config, metadataStore, wal, stateMachine, transport);
+                node = new RaftNode(config, metadataStore, wal, stateMachine, transport, snapshotStore);
                 rpcServer = new RaftRpcServer(
                         config.self().port(),
                         List.of(new RaftGrpcService(node), new KvGrpcService(node)));
                 rpcServer.start();
                 node.start();
                 running = true;
-                log.info("NodeRuntime started on {} (dataDir={}, recoveredLastIndex={})",
-                        config.self().target(), dataDir, wal.lastIndex());
+                log.info("NodeRuntime started on {} (dataDir={}, baseIndex={}, recoveredLastIndex={})",
+                        config.self().target(), dataDir, wal.baseIndex(), wal.lastIndex());
             } catch (IOException | RuntimeException e) {
                 teardownLocked();
                 throw e;
@@ -85,10 +90,6 @@ public final class NodeRuntime implements Closeable {
         }
     }
 
-    /**
-     * Simulates a crash/stop by shutting down consensus timers, gRPC server, transport, and WAL handle.
-     * Persistent files in {@code dataDir} are preserved for {@link #restart()}.
-     */
     public void kill() {
         lifecycleLock.lock();
         try {
@@ -107,9 +108,6 @@ public final class NodeRuntime implements Closeable {
         }
     }
 
-    /**
-     * Restarts this node from its durable on-disk WAL and metadata.
-     */
     public void restart() throws IOException {
         lifecycleLock.lock();
         try {
@@ -140,6 +138,10 @@ public final class NodeRuntime implements Closeable {
         return config.dataDir().resolve(METADATA_FILE);
     }
 
+    public Path snapshotPath() {
+        return config.dataDir().resolve(SNAPSHOT_FILE);
+    }
+
     public RaftNode node() {
         lifecycleLock.lock();
         try {
@@ -149,9 +151,6 @@ public final class NodeRuntime implements Closeable {
         }
     }
 
-    /**
-     * Returns an immutable snapshot of this node's Raft state, even if currently stopped.
-     */
     public NodeSnapshot snapshot() {
         lifecycleLock.lock();
         try {
@@ -160,9 +159,11 @@ public final class NodeRuntime implements Closeable {
             }
             long term = (metadataStore != null) ? metadataStore.load().currentTerm() : 0L;
             String votedFor = (metadataStore != null) ? metadataStore.load().votedFor() : null;
+            long baseIdx = (snapshotStore != null) ? snapshotStore.load().lastIncludedIndex() : 0L;
+            long baseTerm = (snapshotStore != null) ? snapshotStore.load().lastIncludedTerm() : 0L;
             return new NodeSnapshot(
                     config.nodeId(), NodeRole.FOLLOWER, term, votedFor,
-                    null, 0L, 0L, 0L, 0L, false, List.of(), java.util.Set.of(), System.currentTimeMillis());
+                    null, baseIdx, baseIdx, baseIdx, baseTerm, false, List.of(), Set.of(), System.currentTimeMillis());
         } finally {
             lifecycleLock.unlock();
         }
