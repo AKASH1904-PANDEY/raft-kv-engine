@@ -22,13 +22,32 @@ public record ClusterConfig(
         int heartbeatIntervalMs,
         int rpcTimeoutMs,
         Path dataDir,
-        int webPort
+        int webPort,
+        int snapshotThreshold
 ) {
 
     public static final int DEFAULT_MIN_ELECTION_TIMEOUT_MS = 150;
     public static final int DEFAULT_MAX_ELECTION_TIMEOUT_MS = 300;
     public static final int DEFAULT_HEARTBEAT_INTERVAL_MS = 50;
     public static final int DEFAULT_RPC_TIMEOUT_MS = 100;
+    public static final int DEFAULT_SNAPSHOT_THRESHOLD = 1000;
+
+    /**
+     * Backwards-compatible 8-arg constructor using {@link #DEFAULT_SNAPSHOT_THRESHOLD}.
+     */
+    public ClusterConfig(
+            String nodeId,
+            Map<String, PeerAddress> clusterMembers,
+            int minElectionTimeoutMs,
+            int maxElectionTimeoutMs,
+            int heartbeatIntervalMs,
+            int rpcTimeoutMs,
+            Path dataDir,
+            int webPort
+    ) {
+        this(nodeId, clusterMembers, minElectionTimeoutMs, maxElectionTimeoutMs,
+                heartbeatIntervalMs, rpcTimeoutMs, dataDir, webPort, DEFAULT_SNAPSHOT_THRESHOLD);
+    }
 
     /**
      * Network endpoint for a cluster node.
@@ -78,6 +97,9 @@ public record ClusterConfig(
         Objects.requireNonNull(dataDir, "dataDir must not be null");
         if (webPort < 0 || webPort > 65535) {
             throw new IllegalArgumentException("webPort must be in [0, 65535], got: " + webPort);
+        }
+        if (snapshotThreshold < 0) {
+            throw new IllegalArgumentException("snapshotThreshold must be >= 0 (0 disables auto-snapshotting)");
         }
 
         Map<String, PeerAddress> copy = new LinkedHashMap<>();
