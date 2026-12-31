@@ -4,10 +4,14 @@ import com.raftlite.core.ClientReadResult;
 import com.raftlite.core.ClientWriteResult;
 import com.raftlite.core.Command;
 import com.raftlite.core.RaftNode;
+import com.raftlite.proto.CompareAndSwapRequest;
+import com.raftlite.proto.CompareAndSwapResponse;
 import com.raftlite.proto.DeleteRequest;
 import com.raftlite.proto.DeleteResponse;
 import com.raftlite.proto.GetRequest;
 import com.raftlite.proto.GetResponse;
+import com.raftlite.proto.IncrementRequest;
+import com.raftlite.proto.IncrementResponse;
 import com.raftlite.proto.KvServiceGrpc;
 import com.raftlite.proto.PutRequest;
 import com.raftlite.proto.PutResponse;
@@ -22,7 +26,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /**
- * gRPC adapter exposing client {@code Put}, {@code Delete}, and {@code Get} RPCs backed by a {@link RaftNode}.
+ * gRPC adapter exposing client {@code Put}, {@code Delete}, {@code Get}, {@code CompareAndSwap},
+ * and {@code Increment} RPCs backed by a {@link RaftNode}.
  */
 public final class KvGrpcService extends KvServiceGrpc.KvServiceImplBase {
 
@@ -125,6 +130,79 @@ public final class KvGrpcService extends KvServiceGrpc.KvServiceImplBase {
         }
     }
 
+    @Override
+    public void compareAndSwap(
+            CompareAndSwapRequest request,
+            StreamObserver<CompareAndSwapResponse> responseObserver
+    ) {
+        MDC.put("nodeId", node.nodeId());
+        try {
+            if (!node.isAlive()) {
+                responseObserver.onError(Status.UNAVAILABLE.withDescription("Node stopped").asRuntimeException());
+                return;
+            }
+            Command command = Command.cas(
+                    request.getKey(),
+                    request.getExpectedValue(),
+                    request.getNewValue(),
+                    request.getRequestId());
+            ClientWriteResult result = awaitWrite(command);
+            responseObserver.onNext(CompareAndSwapResponse.newBuilder()
+                    .setSuccess(result.success())
+                    .setSwapped(result.conditionMatched())
+                    .setCurrentValue(result.resultValue())
+                    .setError(result.error())
+                    .setLeaderHint(result.leaderHint())
+                    .setCommitIndex(result.commitIndex())
+                    .setTerm(result.term())
+                    .build());
+            responseObserver.onCompleted();
+        } catch (IllegalArgumentException e) {
+            responseObserver.onError(Status.INVALID_ARGUMENT.withDescription(e.getMessage()).asRuntimeException());
+        } catch (Exception e) {
+            log.error("CompareAndSwap failed for key={}", request.getKey(), e);
+            responseObserver.onError(Status.INTERNAL.withDescription(e.getMessage()).withCause(e).asRuntimeException());
+        } finally {
+            MDC.remove("nodeId");
+        }
+    }
+
+    @Override
+    public void increment(
+            IncrementRequest request,
+            StreamObserver<IncrementResponse> responseObserver
+    ) {
+        MDC.put("nodeId", node.nodeId());
+        try {
+            if (!node.isAlive()) {
+                responseObserver.onError(Status.UNAVAILABLE.withDescription("Node stopped").asRuntimeException());
+                return;
+            }
+            Command command = Command.incr(request.getKey(), request.getDelta(), request.getRequestId());
+            ClientWriteResult result = awaitWrite(command);
+            long newVal = 0L;
+            if (result.success() && !result.resultValue().isBlank()) {
+                newVal = Long.parseLong(result.resultValue());
+            }
+            responseObserver.onNext(IncrementResponse.newBuilder()
+                    .setSuccess(result.success())
+                    .setNewValue(newVal)
+                    .setError(result.error())
+                    .setLeaderHint(result.leaderHint())
+                    .setCommitIndex(result.commitIndex())
+                    .setTerm(result.term())
+                    .build());
+            responseObserver.onCompleted();
+        } catch (IllegalArgumentException e) {
+            responseObserver.onError(Status.INVALID_ARGUMENT.withDescription(e.getMessage()).asRuntimeException());
+        } catch (Exception e) {
+            log.error("Increment failed for key={}", request.getKey(), e);
+            responseObserver.onError(Status.INTERNAL.withDescription(e.getMessage()).withCause(e).asRuntimeException());
+        } finally {
+            MDC.remove("nodeId");
+        }
+    }
+
     private ClientWriteResult awaitWrite(Command command) {
         try {
             return node.propose(command).get(writeTimeoutMs, TimeUnit.MILLISECONDS);
@@ -135,7 +213,8 @@ public final class KvGrpcService extends KvServiceGrpc.KvServiceImplBase {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             var snap = node.snapshot();
-            return ClientWriteResult.failure("Interrupted waiting for commit", snap.leaderId(), snap.commitIndex(), snap.currentTerm());
+            return ClientWriteResult.failure(
+                    "Interrupted waiting for commit", snap.leaderId(), snap.commitIndex(), snap.currentTerm());
         } catch (ExecutionException e) {
             var snap = node.snapshot();
             return ClientWriteResult.failure(
