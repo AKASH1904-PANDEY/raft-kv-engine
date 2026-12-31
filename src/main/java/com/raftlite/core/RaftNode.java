@@ -3,11 +3,15 @@ package com.raftlite.core;
 import com.raftlite.kv.KvStateMachine;
 import com.raftlite.proto.AppendEntriesRequest;
 import com.raftlite.proto.AppendEntriesResponse;
+import com.raftlite.proto.InstallSnapshotRequest;
+import com.raftlite.proto.InstallSnapshotResponse;
 import com.raftlite.proto.LogEntryProto;
 import com.raftlite.proto.RequestVoteRequest;
 import com.raftlite.proto.RequestVoteResponse;
+import com.raftlite.proto.SnapshotEntryProto;
 import com.raftlite.rpc.RaftTransport;
 import com.raftlite.wal.MetadataStore;
+import com.raftlite.wal.SnapshotStore;
 import com.raftlite.wal.WriteAheadLog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,6 +23,8 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -27,26 +33,26 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Core Raft consensus engine supporting leader election, heartbeats, log replication,
- * consistency checks with fast conflict backtracking, quorum commit, and state-machine application.
- *
- * <p>Thread-safety discipline:
+ * Core Raft consensus engine supporting:
  * <ul>
- *   <li>All mutable consensus state is guarded by {@link #lock}.</li>
- *   <li>Outbound RPCs are NEVER executed while holding {@link #lock}; immutable requests are
- *       snapshotted under lock, dispatched on {@link #rpcExecutor}, and responses are re-validated
- *       against current {@code role}, {@code currentTerm}, and {@code alive} state.</li>
- *   <li>Durable metadata ({@code currentTerm}, {@code votedFor}) and WAL appends/truncations are
- *       fsync'd before replying to RPCs or launching outbound votes/replication.</li>
+ *   <li>Pre-Vote protocol (Raft Thesis §9.6) to prevent disruptive term bumps.</li>
+ *   <li>Leader election, heartbeats, and term-based split-brain prevention.</li>
+ *   <li>Log replication with fast conflict backtracking and quorum commit (§5.3, §5.4.2).</li>
+ *   <li>Group-commit WAL batching for concurrent client proposals.</li>
+ *   <li>Linearizable reads via {@code ReadIndex} quorum confirmation (§8).</li>
+ *   <li>Log compaction and {@code InstallSnapshot} catch-up (§7).</li>
  * </ul>
  */
 public final class RaftNode implements Closeable {
@@ -61,9 +67,19 @@ public final class RaftNode implements Closeable {
     private final WriteAheadLog wal;
     private final KvStateMachine stateMachine;
     private final RaftTransport transport;
+    private final SnapshotStore snapshotStore;
 
     private final ReentrantLock lock = new ReentrantLock();
     private final Set<String> partitionedPeers = ConcurrentHashMap.newKeySet();
+    private final ConcurrentLinkedQueue<QueuedProposal> writeQueue = new ConcurrentLinkedQueue<>();
+
+    // Metrics counters (for Prometheus /metrics & observability)
+    private final AtomicLong electionsStarted = new AtomicLong();
+    private final AtomicLong preVotesStarted = new AtomicLong();
+    private final AtomicLong readIndexChecks = new AtomicLong();
+    private final AtomicLong snapshotsTaken = new AtomicLong();
+    private final AtomicLong groupCommitBatches = new AtomicLong();
+    private final AtomicLong groupCommitEntries = new AtomicLong();
 
     // Guarded by lock
     private PersistentMetadata metadata;
@@ -73,6 +89,9 @@ public final class RaftNode implements Closeable {
     private long lastApplied = 0L;
     private long electionDeadlineNanos = 0L;
     private long lastHeartbeatSentNanos = 0L;
+    private long lastValidLeaderHearNanos = 0L;
+    private long preVoteGeneration = 0L;
+    private final Set<String> preVotesReceived = new HashSet<>();
     private final Set<String> votesReceived = new HashSet<>();
     private final Map<String, Long> nextIndex = new HashMap<>();
     private final Map<String, Long> matchIndex = new HashMap<>();
@@ -82,6 +101,9 @@ public final class RaftNode implements Closeable {
     private ScheduledExecutorService ticker;
     private ExecutorService rpcExecutor;
 
+    private record QueuedProposal(Command command, CompletableFuture<ClientWriteResult> future) {
+    }
+
     public RaftNode(
             ClusterConfig config,
             MetadataStore metadataStore,
@@ -89,17 +111,35 @@ public final class RaftNode implements Closeable {
             KvStateMachine stateMachine,
             RaftTransport transport
     ) {
+        this(config, metadataStore, wal, stateMachine, transport, null);
+    }
+
+    public RaftNode(
+            ClusterConfig config,
+            MetadataStore metadataStore,
+            WriteAheadLog wal,
+            KvStateMachine stateMachine,
+            RaftTransport transport,
+            SnapshotStore snapshotStore
+    ) {
         this.config = Objects.requireNonNull(config, "config must not be null");
         this.metadataStore = Objects.requireNonNull(metadataStore, "metadataStore must not be null");
         this.wal = Objects.requireNonNull(wal, "wal must not be null");
         this.stateMachine = Objects.requireNonNull(stateMachine, "stateMachine must not be null");
         this.transport = Objects.requireNonNull(transport, "transport must not be null");
+        this.snapshotStore = snapshotStore;
         this.metadata = metadataStore.load();
+
+        long baseIdx = wal.baseIndex();
+        if (snapshotStore != null) {
+            baseIdx = Math.max(baseIdx, snapshotStore.load().lastIncludedIndex());
+        }
+        if (baseIdx > 0 && stateMachine.lastApplied() >= baseIdx) {
+            this.commitIndex = baseIdx;
+            this.lastApplied = baseIdx;
+        }
     }
 
-    /**
-     * Starts randomized election timers and heartbeat/replication ticks for this node.
-     */
     public void start() {
         lock.lock();
         try {
@@ -110,8 +150,10 @@ public final class RaftNode implements Closeable {
             role = NodeRole.FOLLOWER;
             leaderId = null;
             votesReceived.clear();
+            preVotesReceived.clear();
             nextIndex.clear();
             matchIndex.clear();
+            lastValidLeaderHearNanos = 0L;
             resetElectionDeadlineLocked();
 
             String id = config.nodeId();
@@ -121,7 +163,7 @@ public final class RaftNode implements Closeable {
                 return t;
             });
             AtomicInteger rpcThreadSeq = new AtomicInteger(1);
-            int poolSize = Math.max(2, config.remotePeers().size() * 2);
+            int poolSize = Math.max(4, config.remotePeers().size() * 3);
             rpcExecutor = Executors.newFixedThreadPool(poolSize, r -> {
                 Thread t = new Thread(r, "raft-rpc-" + id + "-" + rpcThreadSeq.getAndIncrement());
                 t.setDaemon(true);
@@ -129,16 +171,13 @@ public final class RaftNode implements Closeable {
             });
 
             ticker.scheduleAtFixedRate(this::onTick, TICK_INTERVAL_MS, TICK_INTERVAL_MS, TimeUnit.MILLISECONDS);
-            withMdc(() -> log.info("Started RaftNode (term={}, votedFor={}, lastLogIndex={}, lastLogTerm={})",
-                    metadata.currentTerm(), metadata.votedFor(), wal.lastIndex(), wal.lastTerm()));
+            withMdc(() -> log.info("Started RaftNode (term={}, votedFor={}, baseIndex={}, lastLogIndex={}, lastLogTerm={})",
+                    metadata.currentTerm(), metadata.votedFor(), wal.baseIndex(), wal.lastIndex(), wal.lastTerm()));
         } finally {
             lock.unlock();
         }
     }
 
-    /**
-     * Stops timers and outbound RPC workers (simulates a crash/stop without closing caller-owned storage).
-     */
     public void stop() {
         ScheduledExecutorService tickerToStop;
         ExecutorService rpcToStop;
@@ -152,6 +191,7 @@ public final class RaftNode implements Closeable {
             role = NodeRole.FOLLOWER;
             leaderId = null;
             votesReceived.clear();
+            preVotesReceived.clear();
             nextIndex.clear();
             matchIndex.clear();
             failPendingWritesLocked("Node stopped", null);
@@ -161,6 +201,11 @@ public final class RaftNode implements Closeable {
             rpcExecutor = null;
         } finally {
             lock.unlock();
+        }
+
+        QueuedProposal q;
+        while ((q = writeQueue.poll()) != null) {
+            q.future().complete(ClientWriteResult.failure("Node stopped", null, commitIndex, metadata.currentTerm()));
         }
 
         shutdownExecutor(tickerToStop);
@@ -174,68 +219,243 @@ public final class RaftNode implements Closeable {
     }
 
     /**
-     * Proposes a client state-machine command ({@code PUT} or {@code DELETE}) for quorum replication.
+     * Proposes a command using group-commit WAL batching so concurrent writers share one {@code fsync}.
      */
     public CompletableFuture<ClientWriteResult> propose(Command command) {
         Objects.requireNonNull(command, "command must not be null");
         CompletableFuture<ClientWriteResult> future = new CompletableFuture<>();
-        boolean shouldBroadcast = false;
+        writeQueue.add(new QueuedProposal(command, future));
+        flushWriteQueue();
+        return future;
+    }
 
+    private void flushWriteQueue() {
+        boolean shouldBroadcast = false;
         lock.lock();
         try {
+            List<QueuedProposal> batch = new ArrayList<>();
+            QueuedProposal item;
+            while ((item = writeQueue.poll()) != null) {
+                batch.add(item);
+            }
+            if (batch.isEmpty()) {
+                return;
+            }
+
             if (!alive) {
-                future.complete(ClientWriteResult.failure("Node stopped", null, commitIndex, metadata.currentTerm()));
-                return future;
+                ClientWriteResult fail = ClientWriteResult.failure("Node stopped", null, commitIndex, metadata.currentTerm());
+                for (QueuedProposal p : batch) p.future().complete(fail);
+                return;
             }
             if (role != NodeRole.LEADER) {
-                future.complete(ClientWriteResult.failure("Not leader", leaderId, commitIndex, metadata.currentTerm()));
-                return future;
+                ClientWriteResult fail = ClientWriteResult.failure("Not leader", leaderId, commitIndex, metadata.currentTerm());
+                for (QueuedProposal p : batch) p.future().complete(fail);
+                return;
             }
 
-            long newIndex = wal.lastIndex() + 1;
-            LogEntry entry = new LogEntry(newIndex, metadata.currentTerm(), command);
+            long nextIdx = wal.lastIndex() + 1;
+            long term = metadata.currentTerm();
+            List<LogEntry> entries = new ArrayList<>(batch.size());
+            for (QueuedProposal p : batch) {
+                entries.add(new LogEntry(nextIdx++, term, p.command()));
+            }
+
             try {
-                wal.append(entry);
+                wal.appendAll(entries);
+                groupCommitBatches.incrementAndGet();
+                groupCommitEntries.addAndGet(entries.size());
             } catch (IOException e) {
-                future.complete(ClientWriteResult.failure(
-                        "WAL append failed: " + e.getMessage(), config.nodeId(), commitIndex, metadata.currentTerm()));
-                return future;
+                ClientWriteResult fail = ClientWriteResult.failure(
+                        "WAL append failed: " + e.getMessage(), config.nodeId(), commitIndex, term);
+                for (QueuedProposal p : batch) p.future().complete(fail);
+                return;
             }
 
-            pendingWrites.put(newIndex, future);
+            for (int i = 0; i < batch.size(); i++) {
+                pendingWrites.put(entries.get(i).index(), batch.get(i).future());
+            }
             advanceCommitIndexLocked();
-            shouldBroadcast = !future.isDone() && !config.remotePeers().isEmpty();
+            shouldBroadcast = !config.remotePeers().isEmpty()
+                    && batch.stream().anyMatch(p -> !p.future().isDone());
         } finally {
             lock.unlock();
         }
 
         if (shouldBroadcast) {
-            broadcastAppendEntries();
+            broadcastReplication();
         }
-        return future;
     }
 
     /**
      * Reads a key from the local committed KV state machine.
      *
-     * <p>When {@code linearizable} is true, rejects reads on non-leaders with a {@code leaderHint}.
+     * <p>When {@code linearizable} is {@code true}, executes the Raft {@code ReadIndex} protocol:
+     * verifies leadership with a quorum heartbeat round-trip before serving the read so a
+     * partitioned former leader can never return stale data.
      */
     public ClientReadResult read(String key, boolean linearizable) {
         if (key == null || key.isBlank()) {
             throw new IllegalArgumentException("key must be non-blank");
         }
+        final long readTerm;
+        final long readIndex;
+        final List<ClusterConfig.PeerAddress> peers;
+        final ExecutorService executor;
+
         lock.lock();
         try {
             if (!alive) {
                 return ClientReadResult.failure("Node stopped", null, commitIndex, metadata.currentTerm());
             }
-            if (linearizable && role != NodeRole.LEADER) {
+            if (!linearizable) {
+                return readLocalLocked(key);
+            }
+            if (role != NodeRole.LEADER) {
                 return ClientReadResult.failure("Not leader", leaderId, commitIndex, metadata.currentTerm());
             }
-            Optional<String> value = stateMachine.get(key);
-            return value
-                    .map(v -> ClientReadResult.hit(v, leaderId, commitIndex, metadata.currentTerm()))
-                    .orElseGet(() -> ClientReadResult.miss(leaderId, commitIndex, metadata.currentTerm()));
+            readTerm = metadata.currentTerm();
+            readIndex = commitIndex;
+            peers = config.remotePeers();
+            executor = rpcExecutor;
+            if (peers.isEmpty()) {
+                readIndexChecks.incrementAndGet();
+                return readLocalLocked(key);
+            }
+        } finally {
+            lock.unlock();
+        }
+
+        // ReadIndex quorum confirmation round-trip (outside lock).
+        readIndexChecks.incrementAndGet();
+        boolean quorumConfirmed = confirmLeadershipQuorum(readTerm, peers, executor);
+        if (!quorumConfirmed) {
+            lock.lock();
+            try {
+                return ClientReadResult.failure(
+                        "Failed ReadIndex quorum confirmation", leaderId, commitIndex, metadata.currentTerm());
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        lock.lock();
+        try {
+            if (!alive || role != NodeRole.LEADER || metadata.currentTerm() != readTerm) {
+                return ClientReadResult.failure(
+                        "Lost leadership during ReadIndex", leaderId, commitIndex, metadata.currentTerm());
+            }
+            if (lastApplied < readIndex) {
+                applyCommittedEntriesLocked();
+            }
+            return readLocalLocked(key);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private boolean confirmLeadershipQuorum(
+            long leaderTerm,
+            List<ClusterConfig.PeerAddress> peers,
+            ExecutorService executor
+    ) {
+        if (executor == null || executor.isShutdown()) {
+            return false;
+        }
+        int quorum = config.quorumSize();
+        AtomicInteger acks = new AtomicInteger(1); // Self (leader)
+        CountDownLatch quorumLatch = new CountDownLatch(Math.max(0, quorum - 1));
+        CountDownLatch doneLatch = new CountDownLatch(peers.size());
+
+        AppendEntriesRequest probe;
+        lock.lock();
+        try {
+            probe = AppendEntriesRequest.newBuilder()
+                    .setTerm(leaderTerm)
+                    .setLeaderId(config.nodeId())
+                    .setPrevLogIndex(wal.lastIndex())
+                    .setPrevLogTerm(wal.lastTerm())
+                    .setLeaderCommit(commitIndex)
+                    .build();
+        } finally {
+            lock.unlock();
+        }
+
+        for (ClusterConfig.PeerAddress peer : peers) {
+            if (isPartitionedFrom(peer.nodeId())) {
+                doneLatch.countDown();
+                continue;
+            }
+            submitAsync(executor, () -> {
+                try {
+                    AppendEntriesResponse resp = transport.appendEntries(peer, probe, config.rpcTimeoutMs());
+                    if (resp.getTerm() > leaderTerm) {
+                        lock.lock();
+                        try {
+                            if (alive && resp.getTerm() > metadata.currentTerm()) {
+                                stepDownLocked(resp.getTerm());
+                            }
+                        } finally {
+                            lock.unlock();
+                        }
+                        return;
+                    }
+                    if (resp.getTerm() == leaderTerm) {
+                        acks.incrementAndGet();
+                        quorumLatch.countDown();
+                    }
+                } catch (IOException ignored) {
+                    // Unreachable peer does not contribute to quorum.
+                } finally {
+                    doneLatch.countDown();
+                }
+            });
+        }
+
+        try {
+            long waitMs = Math.max(150L, config.rpcTimeoutMs() * 2L);
+            return quorumLatch.await(waitMs, TimeUnit.MILLISECONDS) && acks.get() >= quorum;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private ClientReadResult readLocalLocked(String key) {
+        Optional<String> value = stateMachine.get(key);
+        return value
+                .map(v -> ClientReadResult.hit(v, leaderId, commitIndex, metadata.currentTerm()))
+                .orElseGet(() -> ClientReadResult.miss(leaderId, commitIndex, metadata.currentTerm()));
+    }
+
+    /**
+     * Handles a non-disruptive {@code PreVote} RPC (Raft Thesis §9.6).
+     * Never modifies {@code currentTerm}, {@code votedFor}, or election timer.
+     */
+    public RequestVoteResponse handlePreVote(RequestVoteRequest request) {
+        Objects.requireNonNull(request, "request must not be null");
+        lock.lock();
+        try {
+            long currentTerm = metadata.currentTerm();
+            if (request.getTerm() < currentTerm) {
+                return RequestVoteResponse.newBuilder().setTerm(currentTerm).setVoteGranted(false).build();
+            }
+
+            long minElectionNanos = TimeUnit.MILLISECONDS.toNanos(config.minElectionTimeoutMs());
+            boolean hasActiveLeader = lastValidLeaderHearNanos > 0
+                    && (System.nanoTime() - lastValidLeaderHearNanos) < minElectionNanos;
+            if (hasActiveLeader) {
+                log.debug("Denied PreVote to {} (active leader {} heard recently)",
+                        request.getCandidateId(), leaderId);
+                return RequestVoteResponse.newBuilder().setTerm(currentTerm).setVoteGranted(false).build();
+            }
+
+            boolean logUpToDate = isCandidateLogUpToDate(
+                    request.getLastLogTerm(), request.getLastLogIndex(),
+                    wal.lastTerm(), wal.lastIndex());
+            return RequestVoteResponse.newBuilder()
+                    .setTerm(currentTerm)
+                    .setVoteGranted(logUpToDate)
+                    .build();
         } finally {
             lock.unlock();
         }
@@ -249,22 +469,14 @@ public final class RaftNode implements Closeable {
         lock.lock();
         try {
             long currentTerm = metadata.currentTerm();
-
-            // 1. Reject candidates with stale term.
             if (request.getTerm() < currentTerm) {
-                return RequestVoteResponse.newBuilder()
-                        .setTerm(currentTerm)
-                        .setVoteGranted(false)
-                        .build();
+                return RequestVoteResponse.newBuilder().setTerm(currentTerm).setVoteGranted(false).build();
             }
-
-            // 2. Step down and persist immediately if we discover a higher term.
             if (request.getTerm() > currentTerm) {
                 stepDownLocked(request.getTerm());
                 currentTerm = metadata.currentTerm();
             }
 
-            // 3. Enforce one-vote-per-term AND up-to-date log restriction (§5.4.1).
             boolean canVote = metadata.canVoteFor(request.getCandidateId());
             boolean logIsUpToDate = isCandidateLogUpToDate(
                     request.getLastLogTerm(), request.getLastLogIndex(),
@@ -274,18 +486,10 @@ public final class RaftNode implements Closeable {
                 persistMetadataLocked(metadata.withVote(request.getCandidateId()));
                 resetElectionDeadlineLocked();
                 log.debug("Granted vote to {} for term {}", request.getCandidateId(), currentTerm);
-                return RequestVoteResponse.newBuilder()
-                        .setTerm(currentTerm)
-                        .setVoteGranted(true)
-                        .build();
+                return RequestVoteResponse.newBuilder().setTerm(currentTerm).setVoteGranted(true).build();
             }
 
-            log.debug("Denied vote to {} for term {} (canVote={}, upToDate={})",
-                    request.getCandidateId(), currentTerm, canVote, logIsUpToDate);
-            return RequestVoteResponse.newBuilder()
-                    .setTerm(currentTerm)
-                    .setVoteGranted(false)
-                    .build();
+            return RequestVoteResponse.newBuilder().setTerm(currentTerm).setVoteGranted(false).build();
         } finally {
             lock.unlock();
         }
@@ -293,41 +497,46 @@ public final class RaftNode implements Closeable {
 
     /**
      * Handles an incoming {@code AppendEntries} RPC including consistency checks,
-     * conflicting suffix truncation, batched durable append, and commit advancement (Raft §5.3).
+     * conflicting suffix truncation, batched durable append, and commit advancement.
      */
     public AppendEntriesResponse handleAppendEntries(AppendEntriesRequest request) {
         Objects.requireNonNull(request, "request must not be null");
         lock.lock();
         try {
             long currentTerm = metadata.currentTerm();
-
-            // 1. Reject leaders with stale term.
             if (request.getTerm() < currentTerm) {
-                return AppendEntriesResponse.newBuilder()
-                        .setTerm(currentTerm)
-                        .setSuccess(false)
-                        .build();
+                return AppendEntriesResponse.newBuilder().setTerm(currentTerm).setSuccess(false).build();
             }
-
-            // 2. Discover higher term -> step down and persist.
             if (request.getTerm() > currentTerm) {
                 stepDownLocked(request.getTerm());
                 currentTerm = metadata.currentTerm();
             } else if (role != NodeRole.FOLLOWER) {
-                // Another candidate won the current term.
                 role = NodeRole.FOLLOWER;
                 votesReceived.clear();
+                preVotesReceived.clear();
                 nextIndex.clear();
                 matchIndex.clear();
                 failPendingWritesLocked("Stepped down to follower", request.getLeaderId());
             }
 
             leaderId = request.getLeaderId();
+            lastValidLeaderHearNanos = System.nanoTime();
             resetElectionDeadlineLocked();
 
-            // 3. Log consistency check on prevLogIndex / prevLogTerm (§5.3).
             long prevLogIndex = request.getPrevLogIndex();
             long prevLogTerm = request.getPrevLogTerm();
+            long baseIdx = wal.baseIndex();
+
+            // If prevLogIndex is already inside our compacted snapshot, ask leader to stay above baseIndex.
+            if (prevLogIndex < baseIdx) {
+                return AppendEntriesResponse.newBuilder()
+                        .setTerm(currentTerm)
+                        .setSuccess(false)
+                        .setConflictIndex(baseIdx + 1)
+                        .setConflictTerm(0L)
+                        .build();
+            }
+
             OptionalLong localTerm = wal.termAt(prevLogIndex);
             if (localTerm.isEmpty()) {
                 return AppendEntriesResponse.newBuilder()
@@ -340,7 +549,7 @@ public final class RaftNode implements Closeable {
             if (localTerm.getAsLong() != prevLogTerm) {
                 long conflictTerm = localTerm.getAsLong();
                 long conflictIndex = prevLogIndex;
-                while (conflictIndex > 1 && wal.termAt(conflictIndex - 1).orElse(-1L) == conflictTerm) {
+                while (conflictIndex > baseIdx + 1 && wal.termAt(conflictIndex - 1).orElse(-1L) == conflictTerm) {
                     conflictIndex--;
                 }
                 return AppendEntriesResponse.newBuilder()
@@ -351,7 +560,6 @@ public final class RaftNode implements Closeable {
                         .build();
             }
 
-            // 4. Resolve conflicts and append new entries durably in one batched fsync.
             List<LogEntryProto> incomingProtos = request.getEntriesList();
             if (!incomingProtos.isEmpty()) {
                 long expectedIndex = prevLogIndex + 1;
@@ -367,11 +575,9 @@ public final class RaftNode implements Closeable {
                         Optional<LogEntry> existing = wal.get(incoming.index());
                         if (existing.isPresent()) {
                             if (existing.get().term() != incoming.term()) {
-                                // Truncate conflicting suffix and append from this point onward.
                                 wal.truncateFrom(incoming.index());
                                 toAppend.add(incoming);
                             }
-                            // Identical index and term: idempotently skip without disturbing later entries.
                         } else {
                             toAppend.add(incoming);
                         }
@@ -385,7 +591,6 @@ public final class RaftNode implements Closeable {
                 }
             }
 
-            // 5. Advance commitIndex safely (never past entries verified against this leader).
             if (request.getLeaderCommit() > commitIndex) {
                 long safeBound = !incomingProtos.isEmpty()
                         ? incomingProtos.get(incomingProtos.size() - 1).getIndex()
@@ -397,18 +602,85 @@ public final class RaftNode implements Closeable {
                 }
             }
 
-            return AppendEntriesResponse.newBuilder()
-                    .setTerm(currentTerm)
-                    .setSuccess(true)
-                    .build();
+            return AppendEntriesResponse.newBuilder().setTerm(currentTerm).setSuccess(true).build();
         } finally {
             lock.unlock();
         }
     }
 
     /**
-     * Captures an immutable read-only snapshot of this node's current state.
+     * Handles an incoming {@code InstallSnapshot} RPC from the leader (Raft §7).
      */
+    public InstallSnapshotResponse handleInstallSnapshot(InstallSnapshotRequest request) {
+        Objects.requireNonNull(request, "request must not be null");
+        lock.lock();
+        try {
+            long currentTerm = metadata.currentTerm();
+            if (request.getTerm() < currentTerm) {
+                return InstallSnapshotResponse.newBuilder().setTerm(currentTerm).setSuccess(false).build();
+            }
+            if (request.getTerm() > currentTerm) {
+                stepDownLocked(request.getTerm());
+                currentTerm = metadata.currentTerm();
+            } else if (role != NodeRole.FOLLOWER) {
+                role = NodeRole.FOLLOWER;
+                votesReceived.clear();
+                preVotesReceived.clear();
+                nextIndex.clear();
+                matchIndex.clear();
+                failPendingWritesLocked("Stepped down to install snapshot", request.getLeaderId());
+            }
+
+            leaderId = request.getLeaderId();
+            lastValidLeaderHearNanos = System.nanoTime();
+            resetElectionDeadlineLocked();
+
+            long snapIdx = request.getLastIncludedIndex();
+            long snapTerm = request.getLastIncludedTerm();
+            if (snapIdx <= wal.baseIndex() || snapIdx <= commitIndex) {
+                return InstallSnapshotResponse.newBuilder().setTerm(currentTerm).setSuccess(true).build();
+            }
+
+            Map<String, String> state = new LinkedHashMap<>(request.getEntriesCount());
+            for (SnapshotEntryProto entry : request.getEntriesList()) {
+                state.put(entry.getKey(), entry.getValue());
+            }
+            Set<String> reqIds = new LinkedHashSet<>(request.getAppliedRequestIdsList());
+            SnapshotData snapshot = new SnapshotData(snapIdx, snapTerm, state, reqIds);
+
+            try {
+                if (snapshotStore != null) {
+                    snapshotStore.save(snapshot);
+                }
+                wal.resetToSnapshot(snapIdx, snapTerm);
+                stateMachine.restoreFromSnapshot(snapshot);
+                commitIndex = snapIdx;
+                lastApplied = snapIdx;
+                snapshotsTaken.incrementAndGet();
+                log.info("Installed snapshot from {} (lastIncludedIndex={}, lastIncludedTerm={}, keys={})",
+                        request.getLeaderId(), snapIdx, snapTerm, state.size());
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed installing snapshot", e);
+            }
+
+            return InstallSnapshotResponse.newBuilder().setTerm(currentTerm).setSuccess(true).build();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Triggers immediate snapshot & WAL compaction up to {@code lastApplied}.
+     */
+    public SnapshotData takeSnapshotNow() throws IOException {
+        lock.lock();
+        try {
+            return takeSnapshotLocked();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public NodeSnapshot snapshot() {
         lock.lock();
         try {
@@ -432,15 +704,40 @@ public final class RaftNode implements Closeable {
         }
     }
 
-    /**
-     * Captures an immutable read-only copy of the committed KV state machine.
-     */
     public Map<String, String> stateMachineSnapshot() {
         return stateMachine.snapshot();
     }
 
     public long walFileSizeBytes() {
         return wal.fileSizeBytes();
+    }
+
+    public long walBaseIndex() {
+        return wal.baseIndex();
+    }
+
+    public long electionsStarted() {
+        return electionsStarted.get();
+    }
+
+    public long preVotesStarted() {
+        return preVotesStarted.get();
+    }
+
+    public long readIndexChecks() {
+        return readIndexChecks.get();
+    }
+
+    public long snapshotsTaken() {
+        return snapshotsTaken.get();
+    }
+
+    public long groupCommitBatches() {
+        return groupCommitBatches.get();
+    }
+
+    public long groupCommitEntries() {
+        return groupCommitEntries.get();
     }
 
     public String nodeId() {
@@ -476,7 +773,7 @@ public final class RaftNode implements Closeable {
     private void onTick() {
         withMdc(() -> {
             long now = System.nanoTime();
-            boolean shouldStartElection = false;
+            boolean shouldStartPreVote = false;
             boolean shouldReplicate = false;
 
             lock.lock();
@@ -491,21 +788,120 @@ public final class RaftNode implements Closeable {
                         shouldReplicate = true;
                     }
                 } else if (now >= electionDeadlineNanos) {
-                    shouldStartElection = true;
+                    shouldStartPreVote = true;
                 }
             } finally {
                 lock.unlock();
             }
 
-            if (shouldStartElection) {
-                startElection();
+            if (shouldStartPreVote) {
+                startPreVote();
             } else if (shouldReplicate) {
-                broadcastAppendEntries();
+                broadcastReplication();
             }
         });
     }
 
-    private void startElection() {
+    private void startPreVote() {
+        final RequestVoteRequest request;
+        final List<ClusterConfig.PeerAddress> peers;
+        final ExecutorService executor;
+        final long baseTerm;
+        final long gen;
+        boolean skipToRealElection = false;
+
+        lock.lock();
+        try {
+            if (!alive || role == NodeRole.LEADER) {
+                return;
+            }
+            if (config.remotePeers().isEmpty()) {
+                skipToRealElection = true;
+                request = null;
+                peers = List.of();
+                executor = null;
+                baseTerm = metadata.currentTerm();
+                gen = 0L;
+            } else {
+                preVotesStarted.incrementAndGet();
+                preVoteGeneration++;
+                gen = preVoteGeneration;
+                baseTerm = metadata.currentTerm();
+                preVotesReceived.clear();
+                preVotesReceived.add(config.nodeId());
+                resetElectionDeadlineLocked();
+
+                request = RequestVoteRequest.newBuilder()
+                        .setTerm(baseTerm + 1)
+                        .setCandidateId(config.nodeId())
+                        .setLastLogIndex(wal.lastIndex())
+                        .setLastLogTerm(wal.lastTerm())
+                        .build();
+                peers = config.remotePeers();
+                executor = rpcExecutor;
+                log.debug("Starting PreVote for proposed term {} (gen={})", baseTerm + 1, gen);
+            }
+        } finally {
+            lock.unlock();
+        }
+
+        if (skipToRealElection) {
+            startRealElection();
+            return;
+        }
+        if (executor == null || executor.isShutdown()) {
+            return;
+        }
+        for (ClusterConfig.PeerAddress peer : peers) {
+            if (isPartitionedFrom(peer.nodeId())) {
+                continue;
+            }
+            submitAsync(executor, () -> sendPreVote(peer, request, baseTerm, gen));
+        }
+    }
+
+    private void sendPreVote(ClusterConfig.PeerAddress peer, RequestVoteRequest request, long baseTerm, long gen) {
+        if (!alive || isPartitionedFrom(peer.nodeId())) {
+            return;
+        }
+        final RequestVoteResponse response;
+        try {
+            response = transport.preVote(peer, request, config.rpcTimeoutMs());
+        } catch (IOException e) {
+            log.debug("PreVote to {} failed: {}", peer.nodeId(), e.getMessage());
+            return;
+        }
+
+        boolean wonPreVote = false;
+        lock.lock();
+        try {
+            if (!alive) {
+                return;
+            }
+            if (response.getTerm() > metadata.currentTerm()) {
+                stepDownLocked(response.getTerm());
+                return;
+            }
+            if (role == NodeRole.LEADER || metadata.currentTerm() != baseTerm || preVoteGeneration != gen) {
+                return;
+            }
+            if (response.getVoteGranted()) {
+                preVotesReceived.add(peer.nodeId());
+                if (preVotesReceived.size() >= config.quorumSize()) {
+                    preVoteGeneration++;
+                    wonPreVote = true;
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+
+        if (wonPreVote) {
+            startRealElection();
+        }
+    }
+
+    private void startRealElection() {
         final RequestVoteRequest request;
         final List<ClusterConfig.PeerAddress> peers;
         final ExecutorService executor;
@@ -517,12 +913,14 @@ public final class RaftNode implements Closeable {
             if (!alive || role == NodeRole.LEADER) {
                 return;
             }
+            electionsStarted.incrementAndGet();
             PersistentMetadata nextMeta = metadata.forNewTerm(metadata.currentTerm() + 1).withVote(config.nodeId());
             persistMetadataLocked(nextMeta);
 
             role = NodeRole.CANDIDATE;
             leaderId = null;
             votesReceived.clear();
+            preVotesReceived.clear();
             votesReceived.add(config.nodeId());
             resetElectionDeadlineLocked();
 
@@ -548,7 +946,7 @@ public final class RaftNode implements Closeable {
         }
 
         if (wonImmediately) {
-            broadcastAppendEntries();
+            broadcastReplication();
             return;
         }
         if (executor == null || executor.isShutdown()) {
@@ -590,8 +988,6 @@ public final class RaftNode implements Closeable {
             }
             if (response.getVoteGranted()) {
                 votesReceived.add(peer.nodeId());
-                log.debug("Received vote from {} for term {} ({}/{})",
-                        peer.nodeId(), electionTerm, votesReceived.size(), config.quorumSize());
                 if (votesReceived.size() >= config.quorumSize()) {
                     becomeLeaderLocked();
                     becameLeader = true;
@@ -602,12 +998,13 @@ public final class RaftNode implements Closeable {
         }
 
         if (becameLeader) {
-            broadcastAppendEntries();
+            broadcastReplication();
         }
     }
 
-    private void broadcastAppendEntries() {
-        final List<PeerDispatch> dispatches = new ArrayList<>();
+    private void broadcastReplication() {
+        final List<PeerDispatch> appendDispatches = new ArrayList<>();
+        final List<SnapshotDispatch> snapshotDispatches = new ArrayList<>();
         final ExecutorService executor;
 
         lock.lock();
@@ -623,7 +1020,12 @@ public final class RaftNode implements Closeable {
                 if (isPartitionedFrom(peer.nodeId())) {
                     continue;
                 }
-                dispatches.add(buildAppendDispatchLocked(peer, leaderTerm));
+                long peerNext = nextIndex.getOrDefault(peer.nodeId(), wal.lastIndex() + 1);
+                if (peerNext <= wal.baseIndex() && snapshotStore != null) {
+                    snapshotDispatches.add(buildSnapshotDispatchLocked(peer, leaderTerm));
+                } else {
+                    appendDispatches.add(buildAppendDispatchLocked(peer, leaderTerm));
+                }
             }
         } finally {
             lock.unlock();
@@ -633,14 +1035,73 @@ public final class RaftNode implements Closeable {
             return;
         }
 
-        for (PeerDispatch dispatch : dispatches) {
-            submitAsync(executor, () -> sendAppendEntries(dispatch));
+        for (SnapshotDispatch sd : snapshotDispatches) {
+            submitAsync(executor, () -> sendInstallSnapshot(sd));
+        }
+        for (PeerDispatch pd : appendDispatches) {
+            submitAsync(executor, () -> sendAppendEntries(pd));
+        }
+    }
+
+    private SnapshotDispatch buildSnapshotDispatchLocked(ClusterConfig.PeerAddress peer, long leaderTerm) {
+        SnapshotData snap = snapshotStore.load();
+        InstallSnapshotRequest.Builder builder = InstallSnapshotRequest.newBuilder()
+                .setTerm(leaderTerm)
+                .setLeaderId(config.nodeId())
+                .setLastIncludedIndex(snap.lastIncludedIndex())
+                .setLastIncludedTerm(snap.lastIncludedTerm())
+                .addAllAppliedRequestIds(snap.appliedRequestIds());
+        for (Map.Entry<String, String> entry : snap.state().entrySet()) {
+            builder.addEntries(SnapshotEntryProto.newBuilder()
+                    .setKey(entry.getKey())
+                    .setValue(entry.getValue())
+                    .build());
+        }
+        return new SnapshotDispatch(peer, builder.build(), leaderTerm, snap.lastIncludedIndex());
+    }
+
+    private void sendInstallSnapshot(SnapshotDispatch dispatch) {
+        ClusterConfig.PeerAddress peer = dispatch.peer();
+        if (!alive || isPartitionedFrom(peer.nodeId())) {
+            return;
+        }
+        final InstallSnapshotResponse response;
+        try {
+            response = transport.installSnapshot(peer, dispatch.request(), config.rpcTimeoutMs() * 2L);
+        } catch (IOException e) {
+            log.debug("InstallSnapshot to {} failed: {}", peer.nodeId(), e.getMessage());
+            return;
+        }
+
+        lock.lock();
+        try {
+            if (!alive) {
+                return;
+            }
+            if (response.getTerm() > metadata.currentTerm()) {
+                stepDownLocked(response.getTerm());
+                return;
+            }
+            if (role != NodeRole.LEADER || metadata.currentTerm() != dispatch.leaderTerm()) {
+                return;
+            }
+            if (response.getSuccess()) {
+                long snapIdx = dispatch.lastIncludedIndex();
+                if (snapIdx > matchIndex.getOrDefault(peer.nodeId(), 0L)) {
+                    matchIndex.put(peer.nodeId(), snapIdx);
+                }
+                if (snapIdx + 1 > nextIndex.getOrDefault(peer.nodeId(), 1L)) {
+                    nextIndex.put(peer.nodeId(), snapIdx + 1);
+                }
+            }
+        } finally {
+            lock.unlock();
         }
     }
 
     private PeerDispatch buildAppendDispatchLocked(ClusterConfig.PeerAddress peer, long leaderTerm) {
         long peerNext = nextIndex.getOrDefault(peer.nodeId(), wal.lastIndex() + 1);
-        long prevLogIndex = Math.max(0L, peerNext - 1);
+        long prevLogIndex = Math.max(wal.baseIndex(), peerNext - 1);
         long prevLogTerm = wal.termAt(prevLogIndex).orElse(0L);
 
         List<LogEntry> entries = wal.readFrom(prevLogIndex + 1);
@@ -675,6 +1136,7 @@ public final class RaftNode implements Closeable {
         }
 
         PeerDispatch followUp = null;
+        SnapshotDispatch snapFollowUp = null;
         ExecutorService executor = null;
 
         lock.lock();
@@ -702,18 +1164,23 @@ public final class RaftNode implements Closeable {
                 }
                 advanceCommitIndexLocked();
 
-                // Catch up immediately if more entries remain beyond this batch.
-                if (nextIndex.getOrDefault(peer.nodeId(), 1L) <= wal.lastIndex()) {
-                    followUp = buildAppendDispatchLocked(peer, dispatch.leaderTerm());
+                long peerNext = nextIndex.getOrDefault(peer.nodeId(), 1L);
+                if (peerNext <= wal.lastIndex()) {
+                    if (peerNext <= wal.baseIndex() && snapshotStore != null) {
+                        snapFollowUp = buildSnapshotDispatchLocked(peer, dispatch.leaderTerm());
+                    } else {
+                        followUp = buildAppendDispatchLocked(peer, dispatch.leaderTerm());
+                    }
                     executor = rpcExecutor;
                 }
             } else {
                 long oldNext = nextIndex.getOrDefault(peer.nodeId(), wal.lastIndex() + 1);
                 long newNext = computeBacktrackNextIndexLocked(oldNext, response);
                 nextIndex.put(peer.nodeId(), newNext);
-                log.debug("AppendEntries rejected by {} (conflictTerm={}, conflictIndex={}); backtracking nextIndex {} -> {}",
-                        peer.nodeId(), response.getConflictTerm(), response.getConflictIndex(), oldNext, newNext);
-                if (newNext < oldNext) {
+                if (newNext <= wal.baseIndex() && snapshotStore != null) {
+                    snapFollowUp = buildSnapshotDispatchLocked(peer, dispatch.leaderTerm());
+                    executor = rpcExecutor;
+                } else if (newNext < oldNext) {
                     followUp = buildAppendDispatchLocked(peer, dispatch.leaderTerm());
                     executor = rpcExecutor;
                 }
@@ -722,9 +1189,14 @@ public final class RaftNode implements Closeable {
             lock.unlock();
         }
 
-        if (followUp != null && executor != null && !executor.isShutdown()) {
-            PeerDispatch nextDispatch = followUp;
-            submitAsync(executor, () -> sendAppendEntries(nextDispatch));
+        if (executor != null && !executor.isShutdown()) {
+            if (snapFollowUp != null) {
+                SnapshotDispatch sd = snapFollowUp;
+                submitAsync(executor, () -> sendInstallSnapshot(sd));
+            } else if (followUp != null) {
+                PeerDispatch pd = followUp;
+                submitAsync(executor, () -> sendAppendEntries(pd));
+            }
         }
     }
 
@@ -748,7 +1220,7 @@ public final class RaftNode implements Closeable {
     }
 
     private long findLastIndexWithTermLocked(long targetTerm) {
-        for (long idx = wal.lastIndex(); idx >= 1; idx--) {
+        for (long idx = wal.lastIndex(); idx > wal.baseIndex(); idx--) {
             OptionalLong t = wal.termAt(idx);
             if (t.isPresent() && t.getAsLong() == targetTerm) {
                 return idx;
@@ -760,10 +1232,6 @@ public final class RaftNode implements Closeable {
         return 0L;
     }
 
-    /**
-     * Advances {@code commitIndex} using Raft §5.4.2 rule: only commit entries from {@code currentTerm}
-     * by counting quorum replicas (prior-term entries commit indirectly beneath them).
-     */
     void advanceCommitIndexLocked() {
         long currentTerm = metadata.currentTerm();
         int quorum = config.quorumSize();
@@ -772,7 +1240,7 @@ public final class RaftNode implements Closeable {
             if (wal.termAt(idx).orElse(0L) != currentTerm) {
                 continue;
             }
-            int replicatedCount = 1; // Self (leader)
+            int replicatedCount = 1;
             for (ClusterConfig.PeerAddress peer : config.remotePeers()) {
                 if (matchIndex.getOrDefault(peer.nodeId(), 0L) >= idx) {
                     replicatedCount++;
@@ -791,22 +1259,45 @@ public final class RaftNode implements Closeable {
             long nextApply = lastApplied + 1;
             LogEntry entry = wal.get(nextApply).orElseThrow(
                     () -> new IllegalStateException("Missing committed WAL entry at index " + nextApply));
-            stateMachine.apply(entry);
+            ApplyResult applied = stateMachine.applyWithResult(entry);
             lastApplied = nextApply;
             CompletableFuture<ClientWriteResult> future = pendingWrites.remove(nextApply);
             if (future != null) {
-                future.complete(ClientWriteResult.ok(config.nodeId(), commitIndex, metadata.currentTerm()));
+                future.complete(ClientWriteResult.ok(
+                        config.nodeId(), commitIndex, metadata.currentTerm(),
+                        applied.conditionMatched(), applied.resultValue()));
             }
         }
+
+        int threshold = config.snapshotThreshold();
+        if (threshold > 0 && snapshotStore != null && (lastApplied - wal.baseIndex()) >= threshold) {
+            try {
+                takeSnapshotLocked();
+            } catch (IOException e) {
+                log.warn("Auto-snapshot failed at index={}: {}", lastApplied, e.getMessage());
+            }
+        }
+    }
+
+    private SnapshotData takeSnapshotLocked() throws IOException {
+        if (snapshotStore == null || lastApplied <= wal.baseIndex()) {
+            return (snapshotStore == null) ? SnapshotData.empty() : snapshotStore.load();
+        }
+        long snapTerm = wal.termAt(lastApplied).orElse(wal.lastTerm());
+        SnapshotData snapshot = stateMachine.createSnapshot(lastApplied, snapTerm);
+        snapshotStore.save(snapshot);
+        wal.compactUpTo(snapshot.lastIncludedIndex(), snapshot.lastIncludedTerm());
+        snapshotsTaken.incrementAndGet();
+        return snapshot;
     }
 
     private void becomeLeaderLocked() {
         role = NodeRole.LEADER;
         leaderId = config.nodeId();
         votesReceived.clear();
+        preVotesReceived.clear();
         lastHeartbeatSentNanos = 0L;
 
-        // Initialize per-peer replication cursors (§5.3).
         nextIndex.clear();
         matchIndex.clear();
         long initialNext = wal.lastIndex() + 1;
@@ -815,7 +1306,6 @@ public final class RaftNode implements Closeable {
             matchIndex.put(peer.nodeId(), 0L);
         }
 
-        // Raft §5.4.2: append a NOOP entry in the new leader's term to commit prior-term entries safely.
         LogEntry noop = new LogEntry(initialNext, metadata.currentTerm(), Command.noop());
         try {
             wal.append(noop);
@@ -833,6 +1323,7 @@ public final class RaftNode implements Closeable {
         role = NodeRole.FOLLOWER;
         leaderId = null;
         votesReceived.clear();
+        preVotesReceived.clear();
         nextIndex.clear();
         matchIndex.clear();
         failPendingWritesLocked("Stepped down due to higher term " + newTerm, null);
@@ -912,9 +1403,14 @@ public final class RaftNode implements Closeable {
     ) {
     }
 
-    /**
-     * Raft §5.4.1 log up-to-date comparison.
-     */
+    private record SnapshotDispatch(
+            ClusterConfig.PeerAddress peer,
+            InstallSnapshotRequest request,
+            long leaderTerm,
+            long lastIncludedIndex
+    ) {
+    }
+
     static boolean isCandidateLogUpToDate(
             long candidateLastTerm,
             long candidateLastIndex,
