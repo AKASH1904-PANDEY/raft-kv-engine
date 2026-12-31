@@ -4,6 +4,8 @@
 
 A portfolio-grade, zero-cost, local-first distributed consensus engine and replicated key-value store built in **Java 17** with **gRPC**, **Protocol Buffers**, a **crash-safe `FileChannel` Write-Ahead Log (WAL)**, **log compaction & snapshots**, **Pre-Vote**, **`ReadIndex` linearizable reads**, **atomic `CAS`/`INCR`**, **Prometheus `/metrics`**, and a **real-time Server-Sent Events (SSE) Web Visualizer**.
 
+![Raft-Lite Real-Time Web Visualizer](docs/visualizer-demo.png)
+
 ---
 
 ## Architecture Diagram
