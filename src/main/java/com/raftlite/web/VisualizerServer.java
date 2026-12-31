@@ -24,8 +24,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Lightweight embedded HTTP + SSE bridge using Java's built-in {@link HttpServer}.
  *
- * <p>Streams read-only cluster snapshots every ~200ms on {@code GET /api/events} and serves
- * the single-page HTML/CSS/Vanilla JS dashboard from {@code classpath:/web/}.
+ * <p>Serves the single-page dashboard, streams snapshots every ~200ms over SSE, exposes
+ * Prometheus {@code /metrics}, fault controls, and {@code PUT}/{@code GET}/{@code DELETE}/{@code CAS}/{@code INCR}.
  */
 public final class VisualizerServer implements Closeable {
 
@@ -67,7 +67,6 @@ public final class VisualizerServer implements Closeable {
     }
 
     private void registerRoutes() {
-        // Static UI assets (zero build step)
         server.createContext("/", ex -> {
             String path = ex.getRequestURI().getPath();
             if ("/".equals(path) || "/index.html".equals(path)) {
@@ -81,7 +80,6 @@ public final class VisualizerServer implements Closeable {
             }
         });
 
-        // Read-only state snapshot & SSE stream
         server.createContext("/api/state", ex -> {
             if (!requireMethod(ex, "GET")) return;
             sendJson(ex, 200, controller.clusterSnapshotJson());
@@ -89,10 +87,18 @@ public final class VisualizerServer implements Closeable {
 
         server.createContext("/api/events", this::handleSseStream);
 
-        // Node fault-injection / lifecycle controls: /api/nodes/{id}/{action}
+        server.createContext("/metrics", ex -> {
+            if (!requireMethod(ex, "GET")) return;
+            byte[] bytes = controller.prometheusMetrics().getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+            ex.sendResponseHeaders(200, bytes.length);
+            try (OutputStream out = ex.getResponseBody()) {
+                out.write(bytes);
+            }
+        });
+
         server.createContext("/api/nodes/", this::handleNodeAction);
 
-        // Cluster-wide partition controls
         server.createContext("/api/cluster/heal", ex -> {
             if (!requireMethod(ex, "POST")) return;
             controller.healAll();
@@ -103,18 +109,28 @@ public final class VisualizerServer implements Closeable {
             if (!requireMethod(ex, "POST")) return;
             try {
                 Map<String, String> body = readJsonBody(ex);
-                String nodeA = requireField(body, "nodeA");
-                String nodeB = requireField(body, "nodeB");
-                controller.partitionLink(nodeA, nodeB);
+                controller.partitionLink(requireField(body, "nodeA"), requireField(body, "nodeB"));
                 sendJson(ex, 200, "{\"ok\":true}");
             } catch (IllegalArgumentException e) {
                 sendJson(ex, 400, "{\"error\":" + JsonWriter.quote(e.getMessage()) + "}");
             }
         });
 
-        // Live KV console endpoints
+        server.createContext("/api/cluster/heal-link", ex -> {
+            if (!requireMethod(ex, "POST")) return;
+            try {
+                Map<String, String> body = readJsonBody(ex);
+                controller.healLink(requireField(body, "nodeA"), requireField(body, "nodeB"));
+                sendJson(ex, 200, "{\"ok\":true}");
+            } catch (IllegalArgumentException e) {
+                sendJson(ex, 400, "{\"error\":" + JsonWriter.quote(e.getMessage()) + "}");
+            }
+        });
+
         server.createContext("/api/kv/put", this::handleKvPut);
         server.createContext("/api/kv/delete", this::handleKvDelete);
+        server.createContext("/api/kv/cas", this::handleKvCas);
+        server.createContext("/api/kv/incr", this::handleKvIncr);
         server.createContext("/api/kv/get", this::handleKvGet);
     }
 
@@ -124,7 +140,7 @@ public final class VisualizerServer implements Closeable {
         ex.getResponseHeaders().set("Cache-Control", "no-cache");
         ex.getResponseHeaders().set("Connection", "keep-alive");
         ex.getResponseHeaders().set("Access-Control-Allow-Origin", "*");
-        ex.sendResponseHeaders(200, 0); // chunked streaming
+        ex.sendResponseHeaders(200, 0);
 
         try (OutputStream out = ex.getResponseBody()) {
             while (!closed && !Thread.currentThread().isInterrupted()) {
@@ -134,7 +150,6 @@ public final class VisualizerServer implements Closeable {
                 Thread.sleep(sseIntervalMs);
             }
         } catch (IOException ignored) {
-            // Client closed SSE connection normally.
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
@@ -201,6 +216,37 @@ public final class VisualizerServer implements Closeable {
         }
     }
 
+    private void handleKvCas(HttpExchange ex) throws IOException {
+        if (!requireMethod(ex, "POST")) return;
+        try {
+            Map<String, String> body = readJsonBody(ex);
+            String key = requireField(body, "key");
+            String expected = body.getOrDefault("expected", "");
+            String newValue = body.getOrDefault("value", "");
+            long startNanos = System.nanoTime();
+            ClientWriteResult res = controller.compareAndSwap(key, expected, newValue);
+            long latencyMs = (System.nanoTime() - startNanos) / 1_000_000L;
+            sendJson(ex, res.success() ? 200 : 503, writeResultJson(res, latencyMs));
+        } catch (IllegalArgumentException e) {
+            sendJson(ex, 400, "{\"error\":" + JsonWriter.quote(e.getMessage()) + "}");
+        }
+    }
+
+    private void handleKvIncr(HttpExchange ex) throws IOException {
+        if (!requireMethod(ex, "POST")) return;
+        try {
+            Map<String, String> body = readJsonBody(ex);
+            String key = requireField(body, "key");
+            long delta = Long.parseLong(body.getOrDefault("delta", "1"));
+            long startNanos = System.nanoTime();
+            ClientWriteResult res = controller.increment(key, delta);
+            long latencyMs = (System.nanoTime() - startNanos) / 1_000_000L;
+            sendJson(ex, res.success() ? 200 : 503, writeResultJson(res, latencyMs));
+        } catch (IllegalArgumentException e) {
+            sendJson(ex, 400, "{\"error\":" + JsonWriter.quote(e.getMessage()) + "}");
+        }
+    }
+
     private void handleKvGet(HttpExchange ex) throws IOException {
         if (!requireMethod(ex, "GET")) return;
         Map<String, String> params = parseQueryParams(ex.getRequestURI().getRawQuery());
@@ -230,6 +276,8 @@ public final class VisualizerServer implements Closeable {
     private static String writeResultJson(ClientWriteResult res, long latencyMs) {
         return "{"
                 + "\"success\":" + res.success() + ","
+                + "\"conditionMatched\":" + res.conditionMatched() + ","
+                + "\"resultValue\":" + JsonWriter.quote(res.resultValue()) + ","
                 + "\"error\":" + JsonWriter.quote(res.error()) + ","
                 + "\"leaderHint\":" + JsonWriter.quote(res.leaderHint()) + ","
                 + "\"commitIndex\":" + res.commitIndex() + ","
